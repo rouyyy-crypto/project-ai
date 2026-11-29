@@ -1,0 +1,477 @@
+"""OpenAI Tool Calling definitions and execution helpers (tool_calling.py).
+
+Exposes customer-facing deterministic business actions from `logic/` to the
+LLM orchestrator using strict OpenAI JSON schemas, `name2func` dispatch, and
+recoverable error handling in `execute_tool_calls`.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from datetime import datetime
+from typing import Any, Callable
+
+from logic import pricing_calc
+from logic.database import STATUS_ALIASES, save_lead
+from logic.rules_engine import check_availability_and_rules, check_date_availability
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _validate_iso_date(date: str) -> str:
+    """Validate that a date string uses strict YYYY-MM-DD format and is a real calendar date."""
+    if not isinstance(date, str) or not _ISO_DATE_RE.match(date.strip()):
+        raise ValueError(
+            f"Invalid date '{date}'. Expected strict YYYY-MM-DD format (e.g., '2027-07-15')."
+        )
+    cleaned = date.strip()
+    try:
+        datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"Invalid calendar date '{cleaned}': {exc}.") from exc
+    return cleaned
+
+
+def _fallback_calculate_quote(
+    date: str,
+    location: str,
+    guests_count: int,
+    musical_style: str,
+    band_size: int,
+    sound_required: bool,
+) -> dict[str, Any]:
+    """Deterministic quote fallback matching app.py::_mock_calculate_quote until pricing_calc is implemented."""
+    base_musicians_cost = band_size * 2000
+    normalized_loc = (location or "").strip().lower()
+    travel_surcharge = 0 if any(k in normalized_loc for k in ("ירושלים", "jerusalem")) else 800
+    sound_equipment_cost = 2200 if sound_required else 0
+    seasonal_adjustment = 0
+    total_exact_price = (
+        base_musicians_cost + travel_surcharge + sound_equipment_cost + seasonal_adjustment
+    )
+    return {
+        "customer_price_range": {
+            "min_price": total_exact_price,
+            "max_price": total_exact_price + 1500,
+        },
+        "manager_exact_breakdown": {
+            "base_musicians_cost": base_musicians_cost,
+            "travel_surcharge": travel_surcharge,
+            "sound_equipment_cost": sound_equipment_cost,
+            "seasonal_adjustment": seasonal_adjustment,
+            "total_exact_price": total_exact_price,
+        },
+    }
+
+
+def calculate_quote(
+    date: str,
+    location: str,
+    guests_count: int,
+    musical_style: str,
+    band_size: int,
+    sound_required: bool,
+) -> dict[str, Any]:
+    """Calculate a deterministic price range and exact manager breakdown.
+
+    Delegates to `logic.pricing_calc.calculate_quote` and falls back to the
+    app.py deterministic quote calculation if `pricing_calc` raises `NotImplementedError`.
+    """
+    cleaned_date = _validate_iso_date(date)
+    if not isinstance(location, str) or not location.strip():
+        raise ValueError("location must be a non-empty city or venue name.")
+    if isinstance(guests_count, bool) or not isinstance(guests_count, int) or guests_count <= 0:
+        raise ValueError("guests_count must be a positive integer.")
+    if not isinstance(musical_style, str) or not musical_style.strip():
+        raise ValueError("musical_style must be a non-empty string.")
+    if isinstance(band_size, bool) or not isinstance(band_size, int) or band_size <= 0:
+        raise ValueError("band_size must be a positive integer.")
+    if not isinstance(sound_required, bool):
+        raise ValueError("sound_required must be a boolean.")
+
+    try:
+        return pricing_calc.calculate_quote(
+            cleaned_date,
+            location.strip(),
+            guests_count,
+            musical_style.strip(),
+            band_size,
+            sound_required,
+        )
+    except NotImplementedError:
+        return _fallback_calculate_quote(
+            cleaned_date,
+            location.strip(),
+            guests_count,
+            musical_style.strip(),
+            band_size,
+            sound_required,
+        )
+
+
+tools: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "check_date_availability",
+            "description": (
+                "Check only whether a specific event date (YYYY-MM-DD) is available in the band's "
+                "local booking calendar. Use this for quick date-only availability inquiries before "
+                "full event parameters are known."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "Requested event date in YYYY-MM-DD format (e.g., '2027-07-15').",
+                    },
+                },
+                "required": ["date"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_availability_and_rules",
+            "description": (
+                "Verify both calendar availability for the event date and business eligibility rules "
+                "(guest count thresholds and supported event types). Always call this once event "
+                "details are provided or updated mid-conversation before giving any quote."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "Mandatory event date in YYYY-MM-DD format (e.g., '2027-07-15').",
+                    },
+                    "location": {
+                        "type": ["string", "null"],
+                        "description": "Optional event city or venue name. Pass null if unknown.",
+                    },
+                    "guests_count": {
+                        "type": ["integer", "null"],
+                        "description": "Optional estimated number of guests. Pass null if unknown.",
+                    },
+                    "event_type": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Optional event type (e.g., 'חתונה', 'בר מצווה', 'בת מצווה', "
+                            "'אירוע חברה', 'אירוע פרטי'). Pass null if unknown."
+                        ),
+                    },
+                },
+                "required": ["date"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calculate_quote",
+            "description": (
+                "Compute the deterministic customer price range (min_price to max_price) and the "
+                "internal manager exact breakdown. Call this only after check_availability_and_rules "
+                "confirms the event is valid, and re-run it if any event parameter changes. "
+                "Never share manager_exact_breakdown with the customer—share only customer_price_range."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "Event date in YYYY-MM-DD format.",
+                    },
+                    "location": {
+                        "type": "string",
+                        "description": "Event city or venue name (e.g., 'ירושלים', 'תל אביב').",
+                    },
+                    "guests_count": {
+                        "type": "integer",
+                        "description": "Estimated number of guests (positive integer).",
+                    },
+                    "musical_style": {
+                        "type": "string",
+                        "description": (
+                            "Preferred musical style (e.g., 'ישראלי-חסידי', 'חסידי', 'ישראלי', "
+                            "'מזרחי', 'כלייזמר', 'ג\\'אז')."
+                        ),
+                    },
+                    "band_size": {
+                        "type": "integer",
+                        "description": "Number of musicians in the band (e.g., 4, 5, 6, or 7).",
+                    },
+                    "sound_required": {
+                        "type": "boolean",
+                        "description": "True if the band provides PA sound system and sound technician.",
+                    },
+                },
+                "required": [
+                    "date",
+                    "location",
+                    "guests_count",
+                    "musical_style",
+                    "band_size",
+                    "sound_required",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_lead",
+            "description": (
+                "Persist a qualified lead (after customer confirmation of the summary/price range) "
+                "or a disqualified lead (rejected due to booked date or rule thresholds) to the CRM "
+                "database with conversation transcript and backend results."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "client_name": {
+                        "type": "string",
+                        "description": "Customer or couple name.",
+                    },
+                    "lead_input": {
+                        "type": "object",
+                        "description": "Structured event parameters collected from the customer.",
+                        "properties": {
+                            "client_name": {"type": "string"},
+                            "client_phone": {"type": ["string", "null"]},
+                            "event_date": {"type": "string"},
+                            "city": {"type": "string"},
+                            "guests_count": {"type": ["integer", "null"]},
+                            "event_type": {"type": "string"},
+                            "band_size": {"type": ["integer", "null"]},
+                            "sound_required": {"type": "boolean"},
+                            "musical_style": {"type": "string"},
+                        },
+                        "required": [
+                            "client_name",
+                            "event_date",
+                            "city",
+                            "event_type",
+                            "sound_required",
+                        ],
+                        "additionalProperties": False,
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["qualified", "disqualified", "ממתין לאישור", "מבוטלת"],
+                        "description": "Use 'qualified' for valid confirmed leads or 'disqualified' for rejected leads.",
+                    },
+                    "transcript": {
+                        "description": "Full conversation transcript as plain text or list of role/content messages.",
+                        "anyOf": [
+                            {"type": "string"},
+                            {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "role": {"type": "string"},
+                                        "content": {"type": "string"},
+                                    },
+                                    "required": ["role", "content"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                        ],
+                    },
+                    "backend_response": {
+                        "type": "object",
+                        "description": "Combined validation and quote payload from check_availability_and_rules and calculate_quote.",
+                        "properties": {
+                            "is_valid": {"type": "boolean"},
+                            "disqualification_reason": {"type": ["string", "null"]},
+                            "customer_price_range": {
+                                "type": ["object", "null"],
+                                "properties": {
+                                    "min_price": {"type": "number"},
+                                    "max_price": {"type": "number"},
+                                },
+                                "required": ["min_price", "max_price"],
+                                "additionalProperties": False,
+                            },
+                            "manager_exact_breakdown": {
+                                "type": ["object", "null"],
+                                "properties": {
+                                    "base_musicians_cost": {"type": "number"},
+                                    "travel_surcharge": {"type": "number"},
+                                    "sound_equipment_cost": {"type": "number"},
+                                    "seasonal_adjustment": {"type": "number"},
+                                    "total_exact_price": {"type": "number"},
+                                },
+                                "required": [
+                                    "base_musicians_cost",
+                                    "travel_surcharge",
+                                    "sound_equipment_cost",
+                                    "seasonal_adjustment",
+                                    "total_exact_price",
+                                ],
+                                "additionalProperties": False,
+                            },
+                        },
+                        "required": [
+                            "is_valid",
+                            "disqualification_reason",
+                            "customer_price_range",
+                            "manager_exact_breakdown",
+                        ],
+                        "additionalProperties": False,
+                    },
+                    "client_phone": {
+                        "type": ["string", "null"],
+                        "description": "Optional customer phone number.",
+                    },
+                    "requested_instruments": {
+                        "type": ["string", "null"],
+                        "description": "Optional requested instruments (e.g., 'קלרינט, כינור').",
+                    },
+                    "conversation_summary": {
+                        "type": ["string", "null"],
+                        "description": "Optional concise Hebrew summary for the band manager dashboard.",
+                    },
+                },
+                "required": [
+                    "client_name",
+                    "lead_input",
+                    "status",
+                    "transcript",
+                    "backend_response",
+                ],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+name2func: dict[str, Callable[..., Any]] = {
+    "check_date_availability": check_date_availability,
+    "check_availability_and_rules": check_availability_and_rules,
+    "calculate_quote": calculate_quote,
+    "save_lead": save_lead,
+}
+
+
+def _validate_and_prepare_args(func_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Validate business/user-fixable constraints before invoking backend functions."""
+    prepared = dict(args)
+
+    if func_name in {"check_date_availability", "check_availability_and_rules", "calculate_quote"}:
+        if "date" not in prepared:
+            raise ValueError("Missing required parameter 'date' (YYYY-MM-DD).")
+        prepared["date"] = _validate_iso_date(prepared["date"])
+
+    if func_name == "check_availability_and_rules":
+        guests = prepared.get("guests_count")
+        if guests is not None:
+            if isinstance(guests, bool) or not isinstance(guests, int) or guests <= 0:
+                raise ValueError("guests_count must be a positive integer.")
+
+    if func_name == "save_lead":
+        lead_input = prepared.get("lead_input")
+        backend_response = prepared.get("backend_response")
+        if not isinstance(lead_input, dict):
+            raise ValueError("lead_input must be an object.")
+        if not isinstance(backend_response, dict):
+            raise ValueError("backend_response must be an object.")
+
+        client_name = (prepared.get("client_name") or lead_input.get("client_name") or "").strip()
+        if not client_name:
+            raise ValueError("client_name is required and cannot be empty.")
+        prepared["client_name"] = client_name
+
+        event_date = lead_input.get("event_date")
+        if event_date:
+            lead_input["event_date"] = _validate_iso_date(event_date)
+
+        status = str(prepared.get("status") or "").strip()
+        if status.lower() not in STATUS_ALIASES and status not in STATUS_ALIASES:
+            raise ValueError(
+                f"Invalid lead status '{status}'. Expected 'qualified' or 'disqualified'."
+            )
+
+        for opt_key in ("client_phone", "requested_instruments", "conversation_summary"):
+            if prepared.get(opt_key) is None:
+                prepared[opt_key] = ""
+
+    return prepared
+
+
+def _extract_tool_call_fields(tool_call: Any) -> tuple[str, str, str]:
+    """Extract (id, function_name, raw_arguments) from an OpenAI ToolCall object or dict."""
+    if isinstance(tool_call, dict):
+        tc_id = str(tool_call.get("id", ""))
+        fn = tool_call.get("function") or {}
+        return tc_id, str(fn.get("name", "")), str(fn.get("arguments", "{}"))
+    return (
+        str(tool_call.id),
+        str(tool_call.function.name),
+        str(tool_call.function.arguments),
+    )
+
+
+def execute_tool_calls(tool_calls: list[Any]) -> list[dict[str, str]]:
+    """Execute OpenAI tool calls safely and return properly formatted tool-role messages."""
+    tool_messages: list[dict[str, str]] = []
+
+    for tool_call in tool_calls:
+        tool_call_id, func_name, raw_args = _extract_tool_call_fields(tool_call)
+
+        if func_name not in name2func:
+            content = (
+                f"Error: Unknown tool '{func_name}'. "
+                f"Available tools: {', '.join(sorted(name2func))}."
+            )
+            tool_messages.append(
+                {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+            )
+            continue
+
+        try:
+            parsed_args = json.loads(raw_args) if raw_args else {}
+        except json.JSONDecodeError as exc:
+            content = (
+                f"Error: Invalid JSON arguments for tool '{func_name}': {exc}. "
+                "Please retry with a valid JSON object."
+            )
+            tool_messages.append(
+                {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+            )
+            continue
+
+        if not isinstance(parsed_args, dict):
+            content = (
+                f"Error: Arguments for tool '{func_name}' must be a JSON object, "
+                f"got {type(parsed_args).__name__}."
+            )
+            tool_messages.append(
+                {"role": "tool", "tool_call_id": tool_call_id, "content": content}
+            )
+            continue
+
+        try:
+            prepared_args = _validate_and_prepare_args(func_name, parsed_args)
+            result = name2func[func_name](**prepared_args)
+            content = json.dumps(result, ensure_ascii=False)
+        except (ValueError, TypeError, KeyError, sqlite3.Error, OSError) as exc:
+            content = f"Error executing '{func_name}': {exc}"
+
+        tool_messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": tool_call_id,
+                "content": content,
+            }
+        )
+
+    return tool_messages

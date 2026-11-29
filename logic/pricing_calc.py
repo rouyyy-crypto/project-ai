@@ -31,7 +31,7 @@ Required Functionality to Implement:
      }
 """
 
-from typing import Any, dict
+from typing import Any
 
 
 def calculate_quote(
