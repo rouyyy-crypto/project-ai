@@ -27,7 +27,7 @@ _DEFAULT_PRICING_CONFIG: dict[str, Any] = {
         "tier_3_remote": 1600.0,
     },
     "seasonal_adjustments": {
-        "peak_summer_multiplier": 1.05,
+        "peak_multiplier": 1.05,
         "winter_discount_multiplier": 0.90,
         "standard_multiplier": 1.00,
         "peak_months": [2, 3, 4, 8, 9, 10],
@@ -197,7 +197,7 @@ def _get_seasonal_multiplier(date_str: str, seasonal_cfg: dict[str, Any]) -> flo
     winter_months = set(seasonal_cfg.get("winter_months", [11, 12, 1]))
 
     if month in peak_months:
-        return float(seasonal_cfg.get("peak_summer_multiplier", 1.05))
+        return float(seasonal_cfg.get("peak_multiplier", 1.05))
     if month in winter_months:
         return float(seasonal_cfg.get("winter_discount_multiplier", 0.90))
     return float(seasonal_cfg.get("standard_multiplier", 1.00))

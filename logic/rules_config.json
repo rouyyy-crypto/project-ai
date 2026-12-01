@@ -27,7 +27,7 @@
       "tier_3_remote": 1600.0
     },
     "seasonal_adjustments": {
-      "peak_summer_multiplier": 1.05,
+      "peak_multiplier": 1.05,
       "winter_discount_multiplier": 0.90,
       "standard_multiplier": 1.00,
       "peak_months": [3, 4, 8, 9],
