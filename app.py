@@ -424,21 +424,27 @@ def _mock_calculate_quote(
     sound_required: bool,
 ) -> dict[str, Any]:
     """Fallback deterministic quote matching DESIGN.md Section 9 until logic/pricing_calc.py is ready."""
-    base_musicians_cost = band_size * 2000
+    base_musicians_cost = band_size * 1200
+    management_fee = 2300
     normalized_loc = (location or "").strip().lower()
     travel_surcharge = 0 if any(k in normalized_loc for k in ("ירושלים", "jerusalem")) else 800
-    sound_equipment_cost = 2200 if sound_required else 0
+    sound_equipment_cost = 3000 if sound_required else 0
     seasonal_adjustment = 0
     total_exact_price = (
-        base_musicians_cost + travel_surcharge + sound_equipment_cost + seasonal_adjustment
+        base_musicians_cost
+        + management_fee
+        + travel_surcharge
+        + sound_equipment_cost
+        + seasonal_adjustment
     )
     return {
         "customer_price_range": {
-            "min_price": total_exact_price,
-            "max_price": total_exact_price + 1500,
+            "min_price": max(0, total_exact_price - 700),
+            "max_price": total_exact_price + 500,
         },
         "manager_exact_breakdown": {
             "base_musicians_cost": base_musicians_cost,
+            "management_fee": management_fee,
             "travel_surcharge": travel_surcharge,
             "sound_equipment_cost": sound_equipment_cost,
             "seasonal_adjustment": seasonal_adjustment,
@@ -895,6 +901,7 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
             <strong>הצעת מחיר מדויקת למנהל (פירוט דטרמיניסטי):</strong>
             <ul>
                 <li>עלות נגנים בסיסית: <strong>{_format_currency(bd.get('base_musicians_cost'))}</strong></li>
+                <li>דמי ניהול: <strong>{_format_currency(bd.get('management_fee', 0))}</strong></li>
                 <li>תוספת נסיעות: <strong>{_format_currency(bd.get('travel_surcharge'))}</strong></li>
                 <li>הגברה וסאונדמן: <strong>{_format_currency(bd.get('sound_equipment_cost'))}</strong></li>
                 <li>התאמת עונה: <strong>{_format_currency(bd.get('seasonal_adjustment'))}</strong></li>

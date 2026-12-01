@@ -15,22 +15,26 @@
       "אירוע חברה",
       "corporate_event"
     ],
-    "max_travel_distance_km": 180
+    "max_travel_distance_km": 250
   },
   "pricing": {
     "base_rate_per_musician": 1200.0,
-    "sound_system_base_fee": 2200.0,
-    "sound_engineer_fee": 1000.0,
+    "management_fee": 2100.0,
+    "sound_total_fee": 3000.0,
     "travel_tiers": {
       "tier_1_local": 0.0,
-      "tier_2_central": 400.0,
-      "tier_3_remote": 800.0
+      "tier_2_central": 800.0,
+      "tier_3_remote": 1600.0
     },
     "seasonal_adjustments": {
-      "peak_summer_multiplier": 1.15,
+      "peak_summer_multiplier": 1.05,
       "winter_discount_multiplier": 0.90,
-      "standard_multiplier": 1.00
+      "standard_multiplier": 1.00,
+      "peak_months": [3, 4, 8, 9],
+      "winter_months": [11, 12, 1, 2],
+      "standard_months": [5, 6, 7, 10]
     },
-    "customer_range_variance_percent": 0.15
+    "customer_range_min_offset": 700.0,
+    "customer_range_max_offset": 500.0
   }
 }

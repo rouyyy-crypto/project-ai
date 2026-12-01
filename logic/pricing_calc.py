@@ -2,36 +2,205 @@
 
 Core Responsibility:
 --------------------
-Pure mathematical, deterministic price calculations.
-Eliminates LLM hallucinations by calculating quotes via code and database tables.
-
-Required Functionality to Implement:
--------------------------------------
-1. `calculate_quote(date: str, location: str, guests_count: int, musical_style: str, band_size: int, sound_required: bool) -> dict`:
-   - Ingest event parameters and pricing tables from `rules_config.json` or database.
-   - Calculate line items:
-     * `base_musicians_cost`: Base rate per musician * band size.
-     * `travel_surcharge`: Mileage/region fee based on venue distance category.
-     * `sound_equipment_cost`: Sound system & sound engineer fee if sound_required.
-     * `seasonal_adjustment`: Peak season / day-of-week multipliers.
-     * `total_exact_price`: Sum of all exact line items.
-   - Return structured payload conforming to Section 8.2 of DESIGN.md:
-     {
-         "customer_price_range": {
-             "min_price": float,
-             "max_price": float
-         },
-         "manager_exact_breakdown": {
-             "base_musicians_cost": float,
-             "travel_surcharge": float,
-             "sound_equipment_cost": float,
-             "seasonal_adjustment": float,
-             "total_exact_price": float
-         }
-     }
+Pure mathematical, deterministic price calculations backed by `rules_config.json`
+and the local SQLite database (`musicians` and `venues` tables).
+Eliminates LLM hallucinations by calculating quotes strictly via code and data.
 """
 
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
 from typing import Any
+
+from logic.database import get_db_path
+
+_DEFAULT_PRICING_CONFIG: dict[str, Any] = {
+    "base_rate_per_musician": 1200.0,
+    "management_fee": 2300.0,
+    "sound_total_fee": 3000.0,
+    "travel_tiers": {
+        "tier_1_local": 0.0,
+        "tier_2_central": 800.0,
+        "tier_3_remote": 1600.0,
+    },
+    "seasonal_adjustments": {
+        "peak_summer_multiplier": 1.05,
+        "winter_discount_multiplier": 0.90,
+        "standard_multiplier": 1.00,
+        "peak_months": [2, 3, 4, 8, 9, 10],
+        "winter_months": [11, 12, 1],
+        "standard_months": [5, 6, 7],
+    },
+    "customer_range_min_offset": 700.0,
+    "customer_range_max_offset": 500.0,
+}
+
+_HOME_BASE_LOCATIONS = {"ירושלים", "jerusalem"}
+
+
+def _get_config_path() -> Path:
+    """Resolve rules_config.json path."""
+    return Path(__file__).resolve().parent / "rules_config.json"
+
+
+def _load_pricing_config() -> dict[str, Any]:
+    """Load the pricing section from rules_config.json with safe defaults."""
+    config = dict(_DEFAULT_PRICING_CONFIG)
+    config_path = _get_config_path()
+    if config_path.is_file():
+        try:
+            raw = json.loads(config_path.read_text(encoding="utf-8"))
+            pricing_section = raw.get("pricing")
+            if isinstance(pricing_section, dict):
+                config.update(pricing_section)
+        except (json.JSONDecodeError, OSError):
+            pass
+    return config
+
+
+def _normalize_requested_musicians(
+    requested_musicians: list[str] | str | None,
+) -> list[str]:
+    """Normalize optional requested musician names into a clean list."""
+    if not requested_musicians:
+        return []
+    if isinstance(requested_musicians, str):
+        raw_items = requested_musicians.split(",")
+    else:
+        raw_items = list(requested_musicians)
+    return [item.strip() for item in raw_items if isinstance(item, str) and item.strip()]
+
+
+def _lookup_musicians_cost(
+    band_size: int,
+    base_rate: float,
+    requested_musicians: list[str] | str | None,
+    resolved_db: Path,
+) -> tuple[float, list[str]]:
+    """Calculate total musician cost, replacing base slots with specific DB rates when requested."""
+    names = _normalize_requested_musicians(requested_musicians)
+    if len(names) > band_size:
+        raise ValueError(
+            f"Requested {len(names)} specific musicians, which exceeds band_size ({band_size})."
+        )
+
+    if not names:
+        return float(band_size) * base_rate, []
+
+    notes: list[str] = []
+    special_rates: list[float] = []
+    db_available = resolved_db.exists()
+
+    conn: sqlite3.Connection | None = None
+    try:
+        if db_available:
+            conn = sqlite3.connect(resolved_db)
+        for name in names:
+            rate: float | None = None
+            if conn is not None:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT rate FROM musicians WHERE TRIM(name) = ? LIMIT 1",
+                    (name,),
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    cursor.execute(
+                        "SELECT rate FROM musicians WHERE name LIKE ? ORDER BY id_musician LIMIT 1",
+                        (f"%{name}%",),
+                    )
+                    row = cursor.fetchone()
+                if row is not None:
+                    rate = float(row[0])
+
+            if rate is None:
+                special_rates.append(base_rate)
+                notes.append(
+                    f"הנגן '{name}' לא נמצא במסד הנתונים, ולכן חושב לפי תעריף הבסיס ({base_rate:,.0f} ₪)."
+                )
+            else:
+                special_rates.append(rate)
+    except sqlite3.Error:
+        remaining = len(names) - len(special_rates)
+        special_rates.extend([base_rate] * max(0, remaining))
+        notes.append("שגיאה בגישה לטבלת הנגנים; הנגנים המבוקשים חושבו לפי תעריף בסיס.")
+    finally:
+        if conn is not None:
+            conn.close()
+
+    standard_slots = band_size - len(names)
+    total_cost = (float(standard_slots) * base_rate) + sum(special_rates)
+    return total_cost, notes
+
+
+def _lookup_travel_surcharge(
+    location: str,
+    travel_tiers: dict[str, Any],
+    resolved_db: Path,
+) -> tuple[float, bool, str | None]:
+    """Resolve travel surcharge from the venues table; return 0 and a note if unrecognized."""
+    tier_map = {
+        1: float(travel_tiers.get("tier_1_local", 0.0)),
+        2: float(travel_tiers.get("tier_2_central", 800.0)),
+        3: float(travel_tiers.get("tier_3_remote", 1600.0)),
+    }
+    cleaned = location.strip()
+    lowered = cleaned.lower()
+
+    if resolved_db.exists():
+        try:
+            conn = sqlite3.connect(resolved_db)
+            cursor = conn.cursor()
+            cursor.execute("SELECT venue_name, address, distance_category FROM venues")
+            venues = cursor.fetchall()
+            conn.close()
+
+            # 1. Exact match on venue_name or address
+            for venue_name, address, category in venues:
+                v_clean = (venue_name or "").strip()
+                a_clean = (address or "").strip()
+                if cleaned == v_clean or cleaned == a_clean:
+                    return tier_map.get(int(category), 0.0), True, None
+
+            # 2. Substring match in either direction (e.g. "אולמי יער" or city inside venue string)
+            if len(cleaned) >= 2:
+                for venue_name, address, category in venues:
+                    v_clean = (venue_name or "").strip()
+                    a_clean = (address or "").strip()
+                    if (
+                        (v_clean and (v_clean in cleaned or cleaned in v_clean))
+                        or (a_clean and (a_clean in cleaned or cleaned in a_clean))
+                    ):
+                        return tier_map.get(int(category), 0.0), True, None
+        except sqlite3.Error:
+            pass
+
+    if any(home in lowered for home in _HOME_BASE_LOCATIONS):
+        return tier_map[1], True, None
+
+    note = (
+        f"מיקום האולם '{cleaned}' לא זוהה במאגר האולמות — המחיר חושב ללא תוספת מרחק, "
+        "ובאם האולם רחוק מהאזורים הרגילים תהיה עלות נוספת של תוספת מרחק."
+    )
+    return 0.0, False, note
+
+
+def _get_seasonal_multiplier(date_str: str, seasonal_cfg: dict[str, Any]) -> float:
+    """Return the seasonal multiplier for the event month."""
+    parsed = datetime.strptime(date_str.strip(), "%Y-%m-%d")
+    month = parsed.month
+
+    peak_months = set(seasonal_cfg.get("peak_months", [2, 3, 4, 8, 9, 10]))
+    winter_months = set(seasonal_cfg.get("winter_months", [11, 12, 1]))
+
+    if month in peak_months:
+        return float(seasonal_cfg.get("peak_summer_multiplier", 1.05))
+    if month in winter_months:
+        return float(seasonal_cfg.get("winter_discount_multiplier", 0.90))
+    return float(seasonal_cfg.get("standard_multiplier", 1.00))
 
 
 def calculate_quote(
@@ -41,9 +210,73 @@ def calculate_quote(
     musical_style: str,
     band_size: int,
     sound_required: bool,
+    requested_musicians: list[str] | str | None = None,
+    db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Placeholder stub for deterministic pricing calculations.
+    """Calculate deterministic customer price range and exact manager cost breakdown."""
+    if not isinstance(date, str) or not date.strip():
+        raise ValueError("date must be a non-empty YYYY-MM-DD string.")
+    if not isinstance(location, str) or not location.strip():
+        raise ValueError("location must be a non-empty city or venue name.")
+    if isinstance(guests_count, bool) or not isinstance(guests_count, int) or guests_count <= 0:
+        raise ValueError("guests_count must be a positive integer.")
+    if not isinstance(musical_style, str) or not musical_style.strip():
+        raise ValueError("musical_style must be a non-empty string.")
+    if isinstance(band_size, bool) or not isinstance(band_size, int) or band_size <= 0:
+        raise ValueError("band_size must be a positive integer.")
+    if not isinstance(sound_required, bool):
+        raise ValueError("sound_required must be a boolean.")
 
-    To be implemented with pricing math and config parameters.
-    """
-    raise NotImplementedError("pricing_calc logic to be implemented.")
+    config = _load_pricing_config()
+    resolved_db = get_db_path(db_path)
+
+    base_rate = float(config.get("base_rate_per_musician", 1200.0))
+    management_fee = float(config.get("management_fee", 2300.0))
+    sound_total_fee = float(config.get("sound_total_fee", 3000.0))
+    travel_tiers = config.get("travel_tiers", {})
+    seasonal_cfg = config.get("seasonal_adjustments", {})
+
+    base_musicians_cost, notes = _lookup_musicians_cost(
+        band_size=band_size,
+        base_rate=base_rate,
+        requested_musicians=requested_musicians,
+        resolved_db=resolved_db,
+    )
+    sound_equipment_cost = sound_total_fee if sound_required else 0.0
+    travel_surcharge, location_recognized, location_note = _lookup_travel_surcharge(
+        location=location,
+        travel_tiers=travel_tiers,
+        resolved_db=resolved_db,
+    )
+    if location_note:
+        notes.append(location_note)
+
+    subtotal = base_musicians_cost + management_fee + travel_surcharge + sound_equipment_cost
+    multiplier = _get_seasonal_multiplier(date, seasonal_cfg)
+    seasonal_adjustment = round(subtotal * (multiplier - 1.0), 2)
+    total_exact_price = round(subtotal + seasonal_adjustment, 2)
+
+    min_offset = float(config.get("customer_range_min_offset", 700.0))
+    max_offset = float(config.get("customer_range_max_offset", 500.0))
+    min_price = round(max(0.0, total_exact_price - min_offset), 2)
+    max_price = round(total_exact_price + max_offset, 2)
+
+    result: dict[str, Any] = {
+        "customer_price_range": {
+            "min_price": min_price,
+            "max_price": max_price,
+        },
+        "manager_exact_breakdown": {
+            "base_musicians_cost": round(base_musicians_cost, 2),
+            "management_fee": round(management_fee, 2),
+            "travel_surcharge": round(travel_surcharge, 2),
+            "sound_equipment_cost": round(sound_equipment_cost, 2),
+            "seasonal_adjustment": seasonal_adjustment,
+            "total_exact_price": total_exact_price,
+        },
+        "location_recognized": location_recognized,
+    }
+    if notes:
+        result["pricing_notes"] = notes
+
+    return result

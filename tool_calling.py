@@ -43,21 +43,27 @@ def _fallback_calculate_quote(
     sound_required: bool,
 ) -> dict[str, Any]:
     """Deterministic quote fallback matching app.py::_mock_calculate_quote until pricing_calc is implemented."""
-    base_musicians_cost = band_size * 2000
+    base_musicians_cost = band_size * 1200
+    management_fee = 2300
     normalized_loc = (location or "").strip().lower()
     travel_surcharge = 0 if any(k in normalized_loc for k in ("ירושלים", "jerusalem")) else 800
-    sound_equipment_cost = 2200 if sound_required else 0
+    sound_equipment_cost = 3000 if sound_required else 0
     seasonal_adjustment = 0
     total_exact_price = (
-        base_musicians_cost + travel_surcharge + sound_equipment_cost + seasonal_adjustment
+        base_musicians_cost
+        + management_fee
+        + travel_surcharge
+        + sound_equipment_cost
+        + seasonal_adjustment
     )
     return {
         "customer_price_range": {
-            "min_price": total_exact_price,
-            "max_price": total_exact_price + 1500,
+            "min_price": max(0, total_exact_price - 700),
+            "max_price": total_exact_price + 500,
         },
         "manager_exact_breakdown": {
             "base_musicians_cost": base_musicians_cost,
+            "management_fee": management_fee,
             "travel_surcharge": travel_surcharge,
             "sound_equipment_cost": sound_equipment_cost,
             "seasonal_adjustment": seasonal_adjustment,
@@ -73,6 +79,7 @@ def calculate_quote(
     musical_style: str,
     band_size: int,
     sound_required: bool,
+    requested_musicians: list[str] | None = None,
 ) -> dict[str, Any]:
     """Calculate a deterministic price range and exact manager breakdown.
 
@@ -90,6 +97,8 @@ def calculate_quote(
         raise ValueError("band_size must be a positive integer.")
     if not isinstance(sound_required, bool):
         raise ValueError("sound_required must be a boolean.")
+    if requested_musicians is not None and not isinstance(requested_musicians, list):
+        raise ValueError("requested_musicians must be a list of musician names or null.")
 
     try:
         return pricing_calc.calculate_quote(
@@ -99,6 +108,7 @@ def calculate_quote(
             musical_style.strip(),
             band_size,
             sound_required,
+            requested_musicians=requested_musicians,
         )
     except NotImplementedError:
         return _fallback_calculate_quote(
@@ -211,6 +221,14 @@ tools: list[dict[str, Any]] = [
                         "type": "boolean",
                         "description": "True if the band provides PA sound system and sound technician.",
                     },
+                    "requested_musicians": {
+                        "type": ["array", "null"],
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional list of specific musician names requested from the band database "
+                            "to replace standard musician slots."
+                        ),
+                    },
                 },
                 "required": [
                     "date",
@@ -305,6 +323,7 @@ tools: list[dict[str, Any]] = [
                                 "type": ["object", "null"],
                                 "properties": {
                                     "base_musicians_cost": {"type": "number"},
+                                    "management_fee": {"type": "number"},
                                     "travel_surcharge": {"type": "number"},
                                     "sound_equipment_cost": {"type": "number"},
                                     "seasonal_adjustment": {"type": "number"},
@@ -312,6 +331,7 @@ tools: list[dict[str, Any]] = [
                                 },
                                 "required": [
                                     "base_musicians_cost",
+                                    "management_fee",
                                     "travel_surcharge",
                                     "sound_equipment_cost",
                                     "seasonal_adjustment",
