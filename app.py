@@ -9,6 +9,7 @@ Routes:
 from __future__ import annotations
 
 import html
+import os
 import re
 from pathlib import Path
 from typing import Any
@@ -37,12 +38,14 @@ INITIAL_BOT_MESSAGE = (
 )
 
 QUICK_START_OPTIONS: list[tuple[str, str]] = [
-    ("📅 בדיקת זמינות לתאריך", "היי, אתם פנויים ב-2027-07-15?"),
-    ("💍 אירוע: חתונה", "מדובר בחתונה, נשמח לבדוק פרטים והצעה ראשונית."),
+    ("💍 חתונה", "מדובר בחתונה, נשמח לבדוק פרטים והצעה ראשונית."),
     ("🎉 בר/בת מצווה או אירוע חברה", "מדובר באירוע בר מצווה / אירוע חברה, מה האפשרויות?"),
     ("🔊 הגברה ומפרט טכני", "האם אתם עושים הגברה גם בכסא כלה וגם בחופה בנוסף לבמה המרכזית?"),
     ("🎵 שיר חופה מיוחד ורפרטואר", "האם אתם מכינים עיבודים מיוחדים לשיר כניסת כלה לחופה?"),
-    ("🎻 הרכב מינימלי (5 נגנים)", "אנחנו מתעניינים בהרכב מינימלי (5 נגנים), מה כלול בו ומה טווח המחיר?"),
+    (
+        "🎻 מעוניין לשמוע על טווח נגנים אפשרי",
+        "מעוניין לשמוע על טווח נגנים אפשרי — אילו גדלי הרכבים ואפשרויות קיימות אצלכם?",
+    ),
 ]
 
 FILTER_CHOICES: list[tuple[str, str]] = [
@@ -97,7 +100,7 @@ APP_CSS = """
 
 .wa-header {
     background: linear-gradient(135deg, #075e54, #128c7e);
-    color: #ffffff;
+    color: #ffffff !important;
     padding: 16px 20px;
     display: flex;
     flex-direction: column;
@@ -107,24 +110,32 @@ APP_CSS = """
     gap: 8px;
 }
 
+.wa-header,
+.wa-header * {
+    color: #ffffff !important;
+}
+
 .wa-header-title {
-    font-size: 1.15rem;
+    font-size: 1.2rem;
     font-weight: 700;
     margin: 0;
+    color: #ffffff !important;
 }
 
 .wa-header-sub {
     font-size: 0.86rem;
-    opacity: 0.92;
+    opacity: 0.94;
     margin-top: 2px;
+    color: #e6fffa !important;
 }
 
 .wa-online-pill {
-    background: rgba(255, 255, 255, 0.18);
+    background: rgba(255, 255, 255, 0.2);
     padding: 4px 12px;
     border-radius: 999px;
     font-size: 0.8rem;
     white-space: nowrap;
+    color: #ffffff !important;
 }
 
 .wa-chatbot {
@@ -145,7 +156,7 @@ APP_CSS = """
 }
 
 .wa-quick-strip {
-    padding: 10px 12px 6px 12px;
+    padding: 10px 12px 8px 12px;
     background: #f7f5f0;
     border-top: 1px solid #e3ded5;
     text-align: center;
@@ -170,40 +181,145 @@ APP_CSS = """
     border-color: #128c7e !important;
 }
 
+.wa-calendar-row {
+    direction: rtl !important;
+    background: #ffffff;
+    border: 1px solid #cde0d8;
+    border-radius: 12px;
+    padding: 8px 12px !important;
+    margin-top: 8px !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 10px !important;
+}
+
 .wa-input-bar {
     background: #f0f2f5;
     padding: 8px 12px 12px 12px;
     border-top: 1px solid #dde2e5;
     justify-content: center !important;
+    align-items: center !important;
+}
+
+/* Send button: text on top, left-pointing send icon underneath */
+button.wa-send-btn,
+.wa-send-btn button {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: center !important;
+    justify-content: center !important;
+    gap: 4px !important;
+    padding: 7px 14px !important;
+    line-height: 1.15 !important;
+    min-height: 52px !important;
+}
+
+button.wa-send-btn::after,
+.wa-send-btn button::after {
+    content: "";
+    display: block;
+    width: 16px;
+    height: 16px;
+    flex-shrink: 0;
+    background-color: #ffffff;
+    -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 12L21 3L16 12L21 21Z'/%3E%3C/svg%3E") no-repeat center / contain;
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M2 12L21 3L16 12L21 21Z'/%3E%3C/svg%3E") no-repeat center / contain;
+}
+
+button.wa-reset-btn,
+.wa-reset-btn button {
+    white-space: nowrap !important;
+    min-height: 52px !important;
 }
 
 /* Manager Dashboard */
 .mgr-page {
     direction: rtl !important;
+    width: 100% !important;
+}
+
+.mgr-header-wrap {
+    width: 100% !important;
 }
 
 .mgr-header {
-    background: linear-gradient(135deg, #1e293b, #334155);
-    color: #f8fafc;
-    padding: 18px 22px;
-    border-radius: 14px;
+    width: 100%;
+    box-sizing: border-box;
+    background: linear-gradient(135deg, #0f172a 0%, #1e3a5f 55%, #1e293b 100%);
+    color: #ffffff !important;
+    padding: 18px 24px;
+    border-radius: 16px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    margin-bottom: 12px;
+    direction: rtl;
+}
+
+.mgr-icon-badge {
+    flex: 0 0 auto;
+    width: 52px;
+    height: 52px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    display: flex;
     align-items: center;
     justify-content: center;
-    text-align: center;
-    gap: 10px;
-    margin-bottom: 12px;
+    font-size: 1.65rem;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.mgr-title-center {
+    flex: 1 1 auto;
+    text-align: center !important;
+    padding: 0 8px;
+}
+
+.mgr-title-center h2 {
+    margin: 0 !important;
+    font-size: 1.5rem !important;
+    font-weight: 800 !important;
+    color: #ffffff !important;
+    letter-spacing: 0.2px;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    text-align: center !important;
+}
+
+.mgr-subtitle {
+    font-size: 0.9rem !important;
+    color: #cbd5e1 !important;
+    margin-top: 6px !important;
+    text-align: center !important;
 }
 
 .mgr-link-pill {
-    background: rgba(255, 255, 255, 0.12);
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    padding: 6px 14px;
-    border-radius: 10px;
+    flex: 0 0 auto;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(147, 197, 253, 0.45);
+    padding: 8px 14px;
+    border-radius: 12px;
     font-size: 0.86rem;
-    color: #e2e8f0;
+    color: #f8fafc !important;
     text-align: center;
+    white-space: nowrap;
+}
+
+.mgr-link-pill a {
+    color: #93c5fd !important;
+    font-weight: 700 !important;
+    text-decoration: underline;
+}
+
+@media (max-width: 780px) {
+    .mgr-header {
+        flex-direction: column;
+        text-align: center;
+    }
 }
 
 .kpi-grid {
@@ -244,42 +360,56 @@ APP_CSS = """
 .kpi-total { border-left: 5px solid #3b82f6 !important; }
 .kpi-rate { border-left: 5px solid #8b5cf6 !important; }
 
-/* Filter & Refresh row aligned to LEFT */
+/* Filter & Refresh row: RTL side-by-side on one row */
 .mgr-controls-row {
     direction: rtl !important;
     display: flex !important;
-    justify-content: flex-end !important;
+    flex-direction: row !important;
+    flex-wrap: nowrap !important;
+    justify-content: space-between !important;
     align-items: center !important;
-    gap: 12px !important;
-}
-
-.mgr-controls-row > .mgr-controls-spacer {
-    flex: 1 1 auto !important;
-    min-width: 0 !important;
-    padding: 0 !important;
-    border: none !important;
-    background: transparent !important;
+    gap: 16px !important;
+    width: 100% !important;
 }
 
 .mgr-controls-row > .mgr-filter-radio {
-    flex: 0 1 auto !important;
-    width: auto !important;
+    flex: 1 1 auto !important;
     min-width: 0 !important;
+    width: auto !important;
 }
 
 .mgr-controls-row > .mgr-refresh-btn {
     flex: 0 0 auto !important;
     width: auto !important;
-    min-width: 140px !important;
+    min-width: 150px !important;
+    white-space: nowrap !important;
 }
 
 .mgr-filter-radio,
-.mgr-filter-radio label,
-.mgr-filter-radio span,
-.mgr-filter-radio fieldset,
+.mgr-filter-radio fieldset {
+    direction: rtl !important;
+    text-align: right !important;
+}
+
+.mgr-filter-radio span[data-testid="block-info"],
+.mgr-filter-radio label > span {
+    text-align: right !important;
+}
+
+.mgr-filter-radio .wrap,
 .mgr-filter-radio [role="radiogroup"] {
-    text-align: left !important;
-    justify-content: flex-end !important;
+    display: flex !important;
+    flex-direction: row !important;
+    flex-wrap: wrap !important;
+    justify-content: flex-start !important;
+    align-items: center !important;
+    gap: 8px !important;
+    direction: rtl !important;
+}
+
+.mgr-filter-radio .wrap label {
+    white-space: nowrap !important;
+    width: auto !important;
 }
 
 /* Table: Title RIGHT, Search LEFT, Columns RTL */
@@ -574,6 +704,16 @@ def _build_conversation_summary(state: dict[str, Any]) -> str:
 def _kb_snippet_answer(text: str) -> list[str]:
     """Provide grounded snippets from local data/*.txt when user asks tech/repertoire questions."""
     answers: list[str] = []
+    if any(k in text for k in ("טווח נגנים", "גדלי הרכבים", "כמה נגנים", "אפשרויות הרכב")):
+        answers.append(
+            "🎻 **טווח נגנים ואפשרויות הרכב:**\n"
+            "• **הרכב בסיסי / מינימלי (5 נגנים):** 4 תפקידי בסיס (קלידים, תופים, גיטרה וזמר) "
+            "+ כלי סולו אחד לבחירה (קלרינט, כינור או סקסופון) — מתאים גם לתקציב מצומצם יותר.\n"
+            "• **הרכב מורחב ומומלץ (6 נגנים):** 4 תפקידי הבסיס + 2 כלי סולו "
+            "(בהמלצתנו: שילוב של קלרינט וכינור יחד).\n"
+            "• **תוספות והתאמות:** ניתן לצרף גם כלי אתני מסורתי (**קמנצ'ה** או **קאנון**), "
+            "או להזמין **הרכב אינטימי של 3 נגנים** לקבלת פנים, כיסא כלה וחופה בלבד (לצד DJ בשאר הערב)."
+        )
     if any(k in text for k in ("הגברה", "סאונד", "כסא כלה", "חופה", "חשמל", "במה")):
         answers.append(
             "🔊 **הגברה ומפרט טכני:** הלהקה מספקת כיסוי סאונד מלא ל־3 מוקדי האירוע "
@@ -598,9 +738,11 @@ def _preview_agent_reply(
     can be replaced or bypassed by calling `agents.orchestrator` directly.
     """
     try:
-        from agents.orchestrator import handle_message  # type: ignore[import-not-found]
+        from agents.orchestrator import _load_dotenv_if_present, handle_message  # type: ignore[import-not-found]
 
-        return handle_message(user_message, history, state)
+        _load_dotenv_if_present()
+        if os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_ADMIN_KEY"):
+            return handle_message(user_message, history, state)
     except ImportError:
         pass
 
@@ -697,12 +839,16 @@ def _preview_agent_reply(
         )
 
     # 5. If mandatory quote details exist, calculate and show range ONLY (never fixed final price)
+    asking_band_range = any(k in user_message for k in ("טווח נגנים", "גדלי הרכבים", "אפשרויות הרכב"))
     has_quote_params = bool(
         state["event_date"]
         and state["is_valid"]
         and state["location"]
         and state["guests_count"]
-        and (state["band_size"] or "הרכב" in user_message or "מחיר" in user_message)
+        and (
+            state["band_size"]
+            or (not asking_band_range and ("הרכב" in user_message or "מחיר" in user_message))
+        )
     )
     if has_quote_params:
         band_size = state["band_size"] or 5
@@ -773,6 +919,28 @@ def on_customer_send(
 def on_customer_reset() -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     """Reset the customer chat to its initial welcome greeting."""
     return "", [{"role": "assistant", "content": INITIAL_BOT_MESSAGE}], _new_chat_state()
+
+
+def on_toggle_calendar(is_open: bool) -> tuple[bool, Any]:
+    """Toggle the inline calendar date picker visibility."""
+    next_open = not is_open
+    return next_open, gr.update(visible=next_open)
+
+
+def on_check_selected_date(
+    selected_date: str | None,
+    history: list[dict[str, Any]],
+    state: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, Any], bool, Any]:
+    """Check availability for a user-selected calendar date (no hardcoded default date)."""
+    cleaned = (selected_date or "").strip()
+    if not cleaned:
+        gr.Warning("אנא בחרו תאריך ביומן לפני לחיצה על בדיקת זמינות.")
+        return history, state, True, gr.update(visible=True)
+    date_only = cleaned.split()[0]
+    prompt = f"היי, אתם פנויים ב-{date_only}?"
+    _, updated_history, updated_state = on_customer_send(prompt, history, state)
+    return updated_history, updated_state, False, gr.update(visible=False)
 
 
 def _format_currency(val: Any) -> str:
@@ -989,16 +1157,17 @@ def create_app() -> gr.Blocks:
     init_db()
 
     # Route 1: Direct Customer Chat Link (`/`)
-    with gr.Blocks(title="צ'אט הזמנת להקה | ייעוץ והצעת מחיר") as demo:
+    with gr.Blocks(title="נציג להקת האירועים שלנו | ייעוץ והצעת מחיר") as demo:
         gr.Navbar(visible=False)
         session_state = gr.State(_new_chat_state)
+        calendar_open_state = gr.State(False)
 
         with gr.Column(elem_classes=["wa-shell"]):
             gr.HTML(
                 """
                 <div class="wa-header">
                     <div>
-                        <div class="wa-header-title">🎶 להקת האירועים — נציג AI להזמנות</div>
+                        <div class="wa-header-title">🎶 נציג להקת האירועים שלנו</div>
                         <div class="wa-header-sub">בדיקת תאריכים, התאמת הרכב וטווח מחיר משוער</div>
                     </div>
                     <div class="wa-online-pill">● זמין עכשיו</div>
@@ -1018,10 +1187,39 @@ def create_app() -> gr.Blocks:
             with gr.Column(elem_classes=["wa-quick-strip"]):
                 gr.Markdown("**אפשרויות התחלה מהירות (או כתבו הודעה חופשית למטה):**")
                 with gr.Row():
+                    date_toggle_btn = gr.Button(
+                        "📅 בדיקת זמינות לתאריך",
+                        size="sm",
+                        elem_classes=["wa-quick-btn"],
+                    )
                     quick_buttons = []
                     for label, prompt_text in QUICK_START_OPTIONS:
                         btn = gr.Button(label, size="sm", elem_classes=["wa-quick-btn"])
                         quick_buttons.append((btn, prompt_text))
+
+                with gr.Row(visible=False, elem_classes=["wa-calendar-row"]) as calendar_row:
+                    date_picker = gr.DateTime(
+                        value=None,
+                        include_time=False,
+                        type="string",
+                        label="בחרו תאריך ביומן",
+                        info="לחצו על אייקון היומן לבחירת תאריך",
+                        scale=3,
+                    )
+                    check_date_btn = gr.Button(
+                        "בדוק זמינות לתאריך",
+                        variant="primary",
+                        size="sm",
+                        scale=1,
+                        min_width=135,
+                    )
+                    close_cal_btn = gr.Button(
+                        "סגור",
+                        variant="secondary",
+                        size="sm",
+                        scale=0,
+                        min_width=70,
+                    )
 
             with gr.Row(elem_classes=["wa-input-bar"]):
                 msg_box = gr.Textbox(
@@ -1030,9 +1228,41 @@ def create_app() -> gr.Blocks:
                     scale=8,
                     container=False,
                 )
-                send_btn = gr.Button("שלח ➤", variant="primary", scale=1, min_width=90)
-                reset_btn = gr.Button("שיחה חדשה", variant="secondary", scale=1, min_width=105)
+                send_btn = gr.Button(
+                    "שלח",
+                    variant="primary",
+                    scale=1,
+                    min_width=90,
+                    elem_classes=["wa-send-btn"],
+                )
+                reset_btn = gr.Button(
+                    "שיחה חדשה",
+                    variant="secondary",
+                    scale=1,
+                    min_width=125,
+                    elem_classes=["wa-reset-btn"],
+                )
 
+        date_toggle_btn.click(
+            fn=on_toggle_calendar,
+            inputs=[calendar_open_state],
+            outputs=[calendar_open_state, calendar_row],
+        )
+        close_cal_btn.click(
+            fn=lambda: (False, gr.update(visible=False)),
+            inputs=[],
+            outputs=[calendar_open_state, calendar_row],
+        )
+        check_date_btn.click(
+            fn=on_check_selected_date,
+            inputs=[date_picker, chatbot, session_state],
+            outputs=[chatbot, session_state, calendar_open_state, calendar_row],
+        )
+        date_picker.submit(
+            fn=on_check_selected_date,
+            inputs=[date_picker, chatbot, session_state],
+            outputs=[chatbot, session_state, calendar_open_state, calendar_row],
+        )
         send_btn.click(
             fn=on_customer_send,
             inputs=[msg_box, chatbot, session_state],
@@ -1063,28 +1293,29 @@ def create_app() -> gr.Blocks:
             gr.HTML(
                 """
                 <div class="mgr-header">
-                    <div>
-                        <h2 style="margin:0; font-size:1.35rem;">🎛️ לוח בקרה למנהל הלהקה (CRM)</h2>
-                        <div style="font-size:0.88rem; opacity:0.85; margin-top:4px;">
+                    <div class="mgr-icon-badge" aria-hidden="true">🎛️</div>
+                    <div class="mgr-title-center">
+                        <h2>לוח בקרה למנהל הלהקה (CRM)</h2>
+                        <div class="mgr-subtitle">
                             מעקב אחר שיחות מוכנות לאישור, עסקאות סגורות ושיחות שסוננו — כולל פירוט תמחור מדויק למנהל
                         </div>
                     </div>
                     <div class="mgr-link-pill">
-                        קישור ישיר ללקוחות: <a href="/" target="_blank" style="color:#93c5fd; font-weight:700;">/ (פתיחת צ'אט לקוח)</a>
+                        קישור ישיר ללקוחות: <a href="/" target="_blank">/ (פתיחת צ'אט לקוח)</a>
                     </div>
                 </div>
-                """
+                """,
+                elem_classes=["mgr-header-wrap"],
             )
 
             kpi_html_box = gr.HTML()
 
             with gr.Row(elem_classes=["mgr-controls-row"]):
-                gr.HTML("", elem_classes=["mgr-controls-spacer"])
                 status_filter = gr.Radio(
                     choices=FILTER_CHOICES,
                     value="הכל",
                     label="סינון לפי סטטוס שיחה",
-                    scale=0,
+                    scale=1,
                     elem_classes=["mgr-filter-radio"],
                 )
                 refresh_btn = gr.Button(
