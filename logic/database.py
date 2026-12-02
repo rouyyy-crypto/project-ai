@@ -20,9 +20,9 @@ STATUS_READY = "ממתין לאישור"   # שיחות "מוכנות" - הסת�
 STATUS_CLOSED = "סגורה"          # שיחות "סגורות" - עסקה נסגרה סופית ע"י מנהל הלהקה
 STATUS_CANCELLED = "מבוטלת"      # שיחות "מבוטלות" - סוננו עקב אילוצים (תאריך תפוס / חריגת סף)
 
-# Future Extension Hook (disabled in MVP until team approves live session persistence)
-STATUS_IN_PROGRESS = "בתהליך"   # שיחות מנוהלות (בתהליך) - שמור להרחבה עתידית
-ENABLE_IN_PROGRESS_TRACKING = False
+# Live in-progress conversation tracking (enabled)
+STATUS_IN_PROGRESS = "בתהליך"   # שיחות פעילות שעדיין בתהליך מול הלקוח
+ENABLE_IN_PROGRESS_TRACKING = True
 
 ACTIVE_DASHBOARD_STATUSES: tuple[str, ...] = (
     STATUS_READY,
@@ -86,6 +86,8 @@ def _ensure_lead_columns(cursor: sqlite3.Cursor) -> None:
         "band_size": "INTEGER",
         "sound_required": "INTEGER DEFAULT 1",
         "updated_at": "TEXT",
+        "session_id": "TEXT",
+        "conversation_stage": "TEXT",
     }
     for col_name, col_type in migrations.items():
         if col_name not in existing_cols:
@@ -154,7 +156,9 @@ def init_db(db_path: str | Path | None = None) -> None:
         musical_style TEXT,
         band_size INTEGER,
         sound_required INTEGER DEFAULT 1,
-        updated_at TEXT
+        updated_at TEXT,
+        session_id TEXT,
+        conversation_stage TEXT
     )
     """)
 
@@ -189,9 +193,15 @@ def save_lead(
     client_phone: str = "",
     requested_instruments: str = "",
     conversation_summary: str = "",
+    session_id: str | None = None,
+    conversation_stage: str | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Persist a qualified or disqualified lead per Section 8.3 of DESIGN.md."""
+    """Persist a qualified or disqualified lead per Section 8.3 of DESIGN.md.
+
+    If `session_id` matches an existing in-progress lead row, upgrades that row
+    in-place instead of creating a duplicate record.
+    """
     init_db(db_path)
     resolved = get_db_path(db_path)
     canonical_status = normalize_status(status)
@@ -206,43 +216,79 @@ def save_lead(
     transcript_text = _format_transcript(transcript)
     breakdown_json = json.dumps(breakdown, ensure_ascii=False) if breakdown else None
     now_iso = _utc_now_iso()
+    resolved_stage = conversation_stage or (
+        "נפסל / סונן (לא עומד בתנאים)"
+        if canonical_status == STATUS_CANCELLED
+        else "אושר והועבר למנהל"
+    )
+
+    values = (
+        client_name or lead_input.get("client_name") or "לקוח ללא שם",
+        client_phone or lead_input.get("client_phone") or "",
+        lead_input.get("event_date") or "",
+        lead_input.get("event_type") or "",
+        lead_input.get("city") or lead_input.get("venue_name") or "",
+        requested_instruments or lead_input.get("requested_instruments") or "",
+        exact_total,
+        transcript_text,
+        canonical_status,
+        min_price,
+        max_price,
+        breakdown_json,
+        conversation_summary or "",
+        disqualification_reason,
+        lead_input.get("guests_count"),
+        lead_input.get("musical_style") or "",
+        lead_input.get("band_size"),
+        1 if lead_input.get("sound_required", True) else 0,
+        now_iso,
+        session_id or "",
+        resolved_stage,
+    )
 
     conn = sqlite3.connect(resolved)
     cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO leads (
-            client_name, client_phone, event_date, event_type, venue_name,
-            requested_instruments, quoted_price, chat_transcript, status,
-            min_price, max_price, price_breakdown, conversation_summary,
-            disqualification_reason, guests_count, musical_style, band_size,
-            sound_required, updated_at
+
+    existing_id = None
+    if session_id:
+        cursor.execute(
+            "SELECT id_lead FROM leads WHERE session_id = ? ORDER BY id_lead DESC LIMIT 1",
+            (session_id,),
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
-            client_name or lead_input.get("client_name") or "לקוח ללא שם",
-            client_phone or lead_input.get("client_phone") or "",
-            lead_input.get("event_date") or "",
-            lead_input.get("event_type") or "",
-            lead_input.get("city") or lead_input.get("venue_name") or "",
-            requested_instruments or lead_input.get("requested_instruments") or "",
-            exact_total,
-            transcript_text,
-            canonical_status,
-            min_price,
-            max_price,
-            breakdown_json,
-            conversation_summary or "",
-            disqualification_reason,
-            lead_input.get("guests_count"),
-            lead_input.get("musical_style") or "",
-            lead_input.get("band_size"),
-            1 if lead_input.get("sound_required", True) else 0,
-            now_iso,
-        ),
-    )
-    lead_id = cursor.lastrowid
+        row = cursor.fetchone()
+        if row:
+            existing_id = int(row[0])
+
+    if existing_id is not None:
+        cursor.execute(
+            """
+            UPDATE leads SET
+                client_name = ?, client_phone = ?, event_date = ?, event_type = ?, venue_name = ?,
+                requested_instruments = ?, quoted_price = ?, chat_transcript = ?, status = ?,
+                min_price = ?, max_price = ?, price_breakdown = ?, conversation_summary = ?,
+                disqualification_reason = ?, guests_count = ?, musical_style = ?, band_size = ?,
+                sound_required = ?, updated_at = ?, session_id = ?, conversation_stage = ?
+            WHERE id_lead = ?
+            """,
+            (*values, existing_id),
+        )
+        lead_id = existing_id
+    else:
+        cursor.execute(
+            """
+            INSERT INTO leads (
+                client_name, client_phone, event_date, event_type, venue_name,
+                requested_instruments, quoted_price, chat_transcript, status,
+                min_price, max_price, price_breakdown, conversation_summary,
+                disqualification_reason, guests_count, musical_style, band_size,
+                sound_required, updated_at, session_id, conversation_stage
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            values,
+        )
+        lead_id = cursor.lastrowid
+
     conn.commit()
     conn.close()
     return {"saved": True, "lead_id": lead_id}
@@ -362,14 +408,156 @@ def get_lead_statistics(
     return counts
 
 
-def upsert_active_conversation_stub(session_id: str, state: dict[str, Any]) -> None:
-    """Future extension hook for tracking live 'בתהליך' conversations.
+def upsert_in_progress_lead(
+    session_id: str,
+    lead_input: dict[str, Any],
+    transcript: str | list[dict[str, Any]],
+    conversation_summary: str,
+    conversation_stage: str,
+    *,
+    backend_response: dict[str, Any] | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Create or update a live 'בתהליך' conversation record for a chat session."""
+    if not ENABLE_IN_PROGRESS_TRACKING or not session_id:
+        return {"saved": False, "lead_id": None}
 
-    Currently a no-op until team approves persisting live in-progress sessions.
-    """
+    init_db(db_path)
+    resolved = get_db_path(db_path)
+    now_iso = _utc_now_iso()
+    transcript_text = _format_transcript(transcript)
+
+    resp = backend_response or {}
+    price_range = resp.get("customer_price_range") or {}
+    breakdown = resp.get("manager_exact_breakdown") or {}
+    min_price = price_range.get("min_price")
+    max_price = price_range.get("max_price")
+    exact_total = breakdown.get("total_exact_price")
+    breakdown_json = json.dumps(breakdown, ensure_ascii=False) if breakdown else None
+
+    conn = sqlite3.connect(resolved)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id_lead, status FROM leads WHERE session_id = ? ORDER BY id_lead DESC LIMIT 1",
+        (session_id,),
+    )
+    row = cursor.fetchone()
+
+    client_name = lead_input.get("client_name") or "לקוח בשיחה פעילה"
+    client_phone = lead_input.get("client_phone") or ""
+    event_date = lead_input.get("event_date") or ""
+    event_type = lead_input.get("event_type") or ""
+    city = lead_input.get("city") or lead_input.get("venue_name") or ""
+    guests_count = lead_input.get("guests_count")
+    musical_style = lead_input.get("musical_style") or ""
+    band_size = lead_input.get("band_size")
+    sound_required = 1 if lead_input.get("sound_required", True) else 0
+
+    if row is not None:
+        lead_id = int(row[0])
+        current_status = normalize_status(row[1])
+        next_status = STATUS_IN_PROGRESS if current_status == STATUS_IN_PROGRESS else current_status
+        cursor.execute(
+            """
+            UPDATE leads SET
+                client_name = ?, client_phone = ?, event_date = ?, event_type = ?, venue_name = ?,
+                quoted_price = COALESCE(?, quoted_price),
+                chat_transcript = ?, status = ?,
+                min_price = COALESCE(?, min_price),
+                max_price = COALESCE(?, max_price),
+                price_breakdown = COALESCE(?, price_breakdown),
+                conversation_summary = ?,
+                guests_count = ?, musical_style = ?, band_size = ?,
+                sound_required = ?, updated_at = ?, conversation_stage = ?
+            WHERE id_lead = ?
+            """,
+            (
+                client_name,
+                client_phone,
+                event_date,
+                event_type,
+                city,
+                exact_total,
+                transcript_text,
+                next_status,
+                min_price,
+                max_price,
+                breakdown_json,
+                conversation_summary,
+                guests_count,
+                musical_style,
+                band_size,
+                sound_required,
+                now_iso,
+                conversation_stage,
+                lead_id,
+            ),
+        )
+    else:
+        cursor.execute(
+            """
+            INSERT INTO leads (
+                client_name, client_phone, event_date, event_type, venue_name,
+                requested_instruments, quoted_price, chat_transcript, status,
+                min_price, max_price, price_breakdown, conversation_summary,
+                disqualification_reason, guests_count, musical_style, band_size,
+                sound_required, updated_at, session_id, conversation_stage
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                client_name,
+                client_phone,
+                event_date,
+                event_type,
+                city,
+                "",
+                exact_total,
+                transcript_text,
+                STATUS_IN_PROGRESS,
+                min_price,
+                max_price,
+                breakdown_json,
+                conversation_summary,
+                None,
+                guests_count,
+                musical_style,
+                band_size,
+                sound_required,
+                now_iso,
+                session_id,
+                conversation_stage,
+            ),
+        )
+        lead_id = cursor.lastrowid
+
+    conn.commit()
+    conn.close()
+    return {"saved": True, "lead_id": lead_id}
+
+
+def upsert_active_conversation_stub(session_id: str, state: dict[str, Any]) -> None:
+    """Backwards-compatible wrapper that persists live 'בתהליך' sessions."""
     if not ENABLE_IN_PROGRESS_TRACKING:
         return
-    raise NotImplementedError("In-progress conversation persistence is pending team approval.")
+    upsert_in_progress_lead(
+        session_id=session_id,
+        lead_input={
+            "client_name": state.get("client_name") or "לקוח בשיחה פעילה",
+            "client_phone": state.get("client_phone") or "",
+            "event_date": state.get("event_date") or "",
+            "city": state.get("location") or "",
+            "guests_count": state.get("guests_count"),
+            "event_type": state.get("event_type") or "",
+            "band_size": state.get("band_size"),
+            "musical_style": state.get("musical_style") or "",
+            "sound_required": state.get("sound_required", True),
+        },
+        transcript=state.get("transcript", []),
+        conversation_summary=state.get("conversation_summary", ""),
+        conversation_stage=state.get("conversation_stage", "שיחה בתהליך"),
+        backend_response=state.get("last_quote"),
+    )
 
 
 if __name__ == "__main__":

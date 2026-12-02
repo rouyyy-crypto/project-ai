@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 import os
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ import gradio as gr
 from logic.database import (
     STATUS_CANCELLED,
     STATUS_CLOSED,
+    STATUS_IN_PROGRESS,
     STATUS_READY,
     get_lead_by_id,
     get_lead_statistics,
@@ -26,6 +28,7 @@ from logic.database import (
     init_db,
     save_lead,
     update_lead_status,
+    upsert_in_progress_lead,
 )
 from logic.rules_engine import check_availability_and_rules
 
@@ -50,6 +53,7 @@ QUICK_START_OPTIONS: list[tuple[str, str]] = [
 
 FILTER_CHOICES: list[tuple[str, str]] = [
     ("הכל", "הכל"),
+    ("בתהליך", STATUS_IN_PROGRESS),
     ("מוכנות (ממתינות לאישור)", STATUS_READY),
     ("סגורות", STATUS_CLOSED),
     ("מבוטלות", STATUS_CANCELLED),
@@ -355,6 +359,7 @@ button.wa-reset-btn,
 }
 
 .kpi-ready { border-left: 5px solid #f59e0b !important; }
+.kpi-in-progress { border-left: 5px solid #06b6d4 !important; }
 .kpi-closed { border-left: 5px solid #10b981 !important; }
 .kpi-cancelled { border-left: 5px solid #ef4444 !important; }
 .kpi-total { border-left: 5px solid #3b82f6 !important; }
@@ -529,6 +534,7 @@ button.wa-reset-btn,
 def _new_chat_state() -> dict[str, Any]:
     """Initialize per-session conversational state for the UI preview adapter."""
     return {
+        "session_id": uuid.uuid4().hex[:12],
         "event_date": None,
         "location": None,
         "guests_count": None,
@@ -686,9 +692,35 @@ def _extract_state_updates(text: str, state: dict[str, Any]) -> bool:
     return changed
 
 
+def _determine_conversation_stage(state: dict[str, Any]) -> str:
+    """Return a clear Hebrew label describing what stage the conversation is currently in."""
+    if state.get("is_valid") is False:
+        return "נפסל / סונן (לא עומד בתנאים)"
+    if state.get("lead_saved") and state.get("is_valid"):
+        return "אושר והועבר למנהל"
+    if state.get("last_quote"):
+        return "ניתנה הצעת מחיר — ממתין לאישור לקוח"
+    if state.get("event_date") and state.get("is_valid"):
+        missing = [
+            label
+            for key, label in (
+                ("location", "מיקום"),
+                ("guests_count", "אורחים"),
+                ("event_type", "סוג אירוע"),
+                ("band_size", "הרכב"),
+            )
+            if not state.get(key)
+        ]
+        if missing:
+            return f"תאריך פנוי — באיסוף פרטים (חסר: {', '.join(missing)})"
+        return "תאריך פנוי — מוכן לחישוב הצעת מחיר"
+    return "תחילת שיחה — איסוף פרטים ראשוני"
+
+
 def _build_conversation_summary(state: dict[str, Any]) -> str:
     """Create a concise Hebrew summary of extracted event parameters for the Manager Dashboard."""
     parts = [
+        f"שלב נוכחי: {_determine_conversation_stage(state)}",
         f"סוג אירוע: {state.get('event_type') or 'לא צוין'}",
         f"תאריך: {state.get('event_date') or 'לא צוין'}",
         f"מיקום/אולם: {state.get('location') or 'לא צוין'}",
@@ -786,6 +818,8 @@ def _preview_agent_reply(
                         "manager_exact_breakdown": None,
                     },
                     conversation_summary=_build_conversation_summary(state),
+                    session_id=state.get("session_id"),
+                    conversation_stage="נפסל / סונן (לא עומד בתנאים)",
                 )
                 state["lead_saved"] = True
 
@@ -831,6 +865,8 @@ def _preview_agent_reply(
                     **quote,
                 },
                 conversation_summary=_build_conversation_summary(state),
+                session_id=state.get("session_id"),
+                conversation_stage="אושר והועבר למנהל",
             )
             state["lead_saved"] = True
         return (
@@ -908,11 +944,36 @@ def on_customer_send(
     text = (user_message or "").strip()
     if not text:
         return "", history, state
+    if not state.get("session_id"):
+        state["session_id"] = uuid.uuid4().hex[:12]
+
+    _extract_state_updates(text, state)
     reply = _preview_agent_reply(text, history, state)
     updated_history = history + [
         {"role": "user", "content": text},
         {"role": "assistant", "content": reply},
     ]
+
+    if not state.get("lead_saved"):
+        upsert_in_progress_lead(
+            session_id=state["session_id"],
+            lead_input={
+                "client_name": state.get("client_name") or "לקוח בשיחה פעילה",
+                "client_phone": state.get("client_phone") or "",
+                "event_date": state.get("event_date") or "",
+                "city": state.get("location") or "",
+                "guests_count": state.get("guests_count"),
+                "event_type": state.get("event_type") or "",
+                "band_size": state.get("band_size"),
+                "musical_style": state.get("musical_style") or "",
+                "sound_required": state.get("sound_required", True),
+            },
+            transcript=updated_history,
+            conversation_summary=_build_conversation_summary(state),
+            conversation_stage=_determine_conversation_stage(state),
+            backend_response=state.get("last_quote"),
+        )
+
     return "", updated_history, state
 
 
@@ -953,6 +1014,7 @@ def _build_kpi_html(stats: dict[str, Any]) -> str:
     """Render clean KPI statistic cards for the Manager Dashboard."""
     cards = [
         ("סה\"כ פניות מתועדות", stats["total"], "kpi-total"),
+        ("בתהליך (שיחות פעילות)", stats["in_progress"], "kpi-in-progress"),
         ("מוכנות (ממתינות לאישור)", stats["ready"], "kpi-ready"),
         ("סגורות (עסקאות שנסגרו)", stats["closed"], "kpi-closed"),
         ("מבוטלות (סוננו / אילוצים)", stats["cancelled"], "kpi-cancelled"),
@@ -991,6 +1053,7 @@ def _leads_to_table_rows(leads: list[dict[str, Any]]) -> list[list[Any]]:
                 range_str,
                 _format_currency(lead.get("quoted_price")),
                 lead.get("status") or "—",
+                lead.get("conversation_stage") or "—",
             ]
         )
     return rows
@@ -1023,12 +1086,14 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
             f"</div>"
         )
 
+    stage_text = lead.get("conversation_stage") or "—"
     transcript_raw = lead.get("chat_transcript") or "אין תמלול זמין."
     summary_and_transcript_html = f"""
     <div class="detail-card">
         <div><strong>לקוח:</strong> {html.escape(str(lead.get('client_name') or '—'))} &nbsp;|&nbsp;
              <strong>טלפון:</strong> {html.escape(str(lead.get('client_phone') or '—'))} &nbsp;|&nbsp;
-             <strong>סטטוס:</strong> {html.escape(str(lead.get('status') or '—'))}</div>
+             <strong>סטטוס:</strong> {html.escape(str(lead.get('status') or '—'))} &nbsp;|&nbsp;
+             <strong>שלב בשיחה:</strong> {html.escape(str(stage_text))}</div>
         <div style="margin-top:8px;"><strong>סיכום השיחה:</strong> {html.escape(summary_text)}</div>
         {disq_html}
         <div style="margin-top:10px; font-weight:600;">תמלול השיחה:</div>
@@ -1106,8 +1171,8 @@ def refresh_dashboard(
     selected_lead_id: int | None = None,
 ) -> tuple[str, list[list[Any]], Any, str, str, str, str]:
     """Reload KPI cards, filtered table, selector dropdown, and detail panel."""
-    stats = get_lead_statistics(include_in_progress=False)
-    leads = get_leads(status_filter=status_filter, include_in_progress=False)
+    stats = get_lead_statistics(include_in_progress=True)
+    leads = get_leads(status_filter=status_filter, include_in_progress=True)
     kpi_html = _build_kpi_html(stats)
     rows = _leads_to_table_rows(leads)
 
@@ -1336,8 +1401,9 @@ def create_app() -> gr.Blocks:
                     "הצעה ללקוח (טווח)",
                     "מחיר מדויק (מנהל)",
                     "סטטוס",
+                    "שלב בשיחה",
                 ],
-                datatype=["number", "str", "str", "str", "str", "str", "str", "str", "str"],
+                datatype=["number", "str", "str", "str", "str", "str", "str", "str", "str", "str"],
                 type="array",
                 interactive=False,
                 show_search="search",
