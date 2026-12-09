@@ -90,10 +90,22 @@ APP_CSS = """
     text-align: center !important;
 }
 
-/* WhatsApp-style Customer Chat */
+/* WhatsApp-style Customer Chat (fixed-height viewport layout) */
+.gradio-container:has(.wa-shell) {
+    padding: 4px 12px !important;
+}
+
+.gradio-container:has(.wa-shell) footer {
+    display: none !important;
+}
+
 .wa-shell {
-    max-width: 780px;
-    margin: 0 auto;
+    width: 100% !important;
+    max-width: 720px !important;
+    margin: 0 auto !important;
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 0 !important;
     border-radius: 16px;
     overflow: hidden;
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.08);
@@ -103,15 +115,16 @@ APP_CSS = """
 }
 
 .wa-header {
+    flex: 0 0 auto !important;
     background: linear-gradient(135deg, #075e54, #128c7e);
     color: #ffffff !important;
-    padding: 16px 20px;
+    padding: 8px 16px;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
     text-align: center;
-    gap: 8px;
+    gap: 2px;
 }
 
 .wa-header,
@@ -160,13 +173,59 @@ APP_CSS = """
 }
 
 .wa-quick-strip {
-    padding: 10px 12px 8px 12px;
+    flex: 0 0 auto !important;
+    flex-grow: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    padding: 4px 10px !important;
+    gap: 0 !important;
     background: #f7f5f0;
     border-top: 1px solid #e3ded5;
     text-align: center;
 }
 
+.wa-quick-strip > .gr-row,
 .wa-quick-strip .gr-row {
+    flex: 0 0 auto !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    justify-content: center !important;
+}
+
+.wa-quick-toggle-wrap {
+    display: flex !important;
+    justify-content: center !important;
+    align-items: center !important;
+}
+
+button.wa-quick-toggle-btn,
+.wa-quick-toggle-btn button {
+    width: auto !important;
+    min-width: 0 !important;
+    flex: 0 0 auto !important;
+    border-radius: 999px !important;
+    font-size: 0.78rem !important;
+    font-weight: 600 !important;
+    padding: 4px 14px !important;
+    min-height: 28px !important;
+    line-height: 1.2 !important;
+    background: #ffffff !important;
+    border: 1px solid #cde0d8 !important;
+    color: #075e54 !important;
+    margin: 0 auto !important;
+}
+
+button.wa-quick-toggle-btn:hover,
+.wa-quick-toggle-btn button:hover {
+    background: #e7f6f1 !important;
+    border-color: #128c7e !important;
+}
+
+.wa-quick-options-row {
+    margin-top: 6px !important;
+    flex-wrap: wrap !important;
+    gap: 6px !important;
     justify-content: center !important;
 }
 
@@ -198,8 +257,11 @@ APP_CSS = """
 }
 
 .wa-input-bar {
+    flex: 0 0 auto !important;
+    flex-grow: 0 !important;
+    min-height: 0 !important;
     background: #f0f2f5;
-    padding: 8px 12px 12px 12px;
+    padding: 6px 10px 8px 10px;
     border-top: 1px solid #dde2e5;
     justify-content: center !important;
     align-items: center !important;
@@ -982,10 +1044,16 @@ def on_customer_reset() -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
     return "", [{"role": "assistant", "content": INITIAL_BOT_MESSAGE}], _new_chat_state()
 
 
-def on_toggle_calendar(is_open: bool) -> tuple[bool, Any]:
-    """Toggle the inline calendar date picker visibility."""
+def on_toggle_calendar(is_open: bool) -> tuple[bool, Any, bool, Any]:
+    """Toggle the inline calendar date picker and close quick-reply options."""
     next_open = not is_open
-    return next_open, gr.update(visible=next_open)
+    return next_open, gr.update(visible=next_open), False, gr.update(visible=False)
+
+
+def on_toggle_quick_options(is_open: bool) -> tuple[bool, Any, bool, Any]:
+    """Toggle the collapsible quick-reply starter buttons and close the calendar."""
+    next_open = not is_open
+    return next_open, gr.update(visible=next_open), False, gr.update(visible=False)
 
 
 def on_check_selected_date(
@@ -1050,6 +1118,7 @@ def _leads_to_table_rows(leads: list[dict[str, Any]]) -> list[list[Any]]:
                 lead.get("event_type") or "—",
                 lead.get("venue_name") or "—",
                 lead.get("guests_count") or "—",
+                lead.get("band_size") if lead.get("band_size") is not None else "—",
                 range_str,
                 _format_currency(lead.get("quoted_price")),
                 lead.get("status") or "—",
@@ -1226,6 +1295,7 @@ def create_app() -> gr.Blocks:
         gr.Navbar(visible=False)
         session_state = gr.State(_new_chat_state)
         calendar_open_state = gr.State(False)
+        quick_open_state = gr.State(False)
 
         with gr.Column(elem_classes=["wa-shell"]):
             gr.HTML(
@@ -1244,14 +1314,23 @@ def create_app() -> gr.Blocks:
                 value=[{"role": "assistant", "content": INITIAL_BOT_MESSAGE}],
                 rtl=True,
                 layout="bubble",
-                height=470,
+                height="calc(100dvh - 255px)",
+                min_height="calc(100dvh - 255px)",
+                max_height="calc(100dvh - 255px)",
                 show_label=False,
                 elem_classes=["wa-chatbot"],
             )
 
             with gr.Column(elem_classes=["wa-quick-strip"]):
-                gr.Markdown("**אפשרויות התחלה מהירות (או כתבו הודעה חופשית למטה):**")
-                with gr.Row():
+                with gr.Row(elem_classes=["wa-quick-toggle-wrap"]):
+                    quick_toggle_btn = gr.Button(
+                        "⚡ כפתורים מהירים",
+                        size="sm",
+                        scale=0,
+                        elem_classes=["wa-quick-toggle-btn"],
+                    )
+
+                with gr.Row(visible=False, elem_classes=["wa-quick-options-row"]) as quick_options_row:
                     date_toggle_btn = gr.Button(
                         "📅 בדיקת זמינות לתאריך",
                         size="sm",
@@ -1288,7 +1367,7 @@ def create_app() -> gr.Blocks:
 
             with gr.Row(elem_classes=["wa-input-bar"]):
                 msg_box = gr.Textbox(
-                    placeholder="כתבו הודעה כאן... (למשל: אתם פנויים ב-2027-07-15?)",
+                    placeholder="כתבו הודעה כאן... (למשל: היי אנחנו __, אתם פנויים ב-2027-07-15?)",
                     show_label=False,
                     scale=8,
                     container=False,
@@ -1311,7 +1390,12 @@ def create_app() -> gr.Blocks:
         date_toggle_btn.click(
             fn=on_toggle_calendar,
             inputs=[calendar_open_state],
-            outputs=[calendar_open_state, calendar_row],
+            outputs=[calendar_open_state, calendar_row, quick_open_state, quick_options_row],
+        )
+        quick_toggle_btn.click(
+            fn=on_toggle_quick_options,
+            inputs=[quick_open_state],
+            outputs=[quick_open_state, quick_options_row, calendar_open_state, calendar_row],
         )
         close_cal_btn.click(
             fn=lambda: (False, gr.update(visible=False)),
@@ -1345,9 +1429,13 @@ def create_app() -> gr.Blocks:
         )
         for btn, prompt_text in quick_buttons:
             btn.click(
-                fn=lambda history, state, q=prompt_text: on_customer_send(q, history, state),
+                fn=lambda history, state, q=prompt_text: (
+                    *on_customer_send(q, history, state),
+                    False,
+                    gr.update(visible=False),
+                ),
                 inputs=[chatbot, session_state],
-                outputs=[msg_box, chatbot, session_state],
+                outputs=[msg_box, chatbot, session_state, quick_open_state, quick_options_row],
             )
 
     # Route 2: Band Manager CRM Dashboard (`/manager`) — hidden from customer navbar
@@ -1398,12 +1486,13 @@ def create_app() -> gr.Blocks:
                     "סוג אירוע",
                     "מיקום/אולם",
                     "אורחים",
+                    "מס' נגנים",
                     "הצעה ללקוח (טווח)",
                     "מחיר מדויק (מנהל)",
                     "סטטוס",
                     "שלב בשיחה",
                 ],
-                datatype=["number", "str", "str", "str", "str", "str", "str", "str", "str", "str"],
+                datatype=["number", "str", "str", "str", "str", "str", "str", "str", "str", "str", "str"],
                 type="array",
                 interactive=False,
                 show_search="search",
