@@ -1,8 +1,8 @@
 """AI Conversation Orchestrator (agents/orchestrator.py).
 
-Manages multi-turn Hebrew customer conversations using OpenAI Chat Completions
-with tool calling wired via `tool_calling.py`, grounded in the local knowledge
-base (`data/*.txt`).
+Manages multi-turn Hebrew customer conversations using the official Google GenAI SDK
+(`google-genai`) with tool calling wired via `tool_calling.py`, grounded in the local
+knowledge base (`data/*.txt`).
 """
 
 from __future__ import annotations
@@ -12,13 +12,15 @@ import os
 from pathlib import Path
 from typing import Any
 
-from openai import OpenAI
+from google import genai
+from google.genai import types
 
 from tool_calling import execute_tool_calls, tools
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
-DEFAULT_MODEL = "gpt-4o-mini"
+MODEL = "gemini-3.5-flash-lite"
+DEFAULT_MODEL = MODEL
 MAX_TOOL_ROUNDS = 8
 
 
@@ -35,16 +37,32 @@ def _load_dotenv_if_present() -> None:
             key, value = line.split("=", 1)
             key = key.strip()
             value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
+            if key and not os.environ.get(key):
                 os.environ[key] = value
     except OSError:
         pass
 
 
-def _get_openai_client() -> OpenAI:
-    """Create an OpenAI client instance using environment configuration."""
+def _get_genai_client() -> genai.Client:
+    """Create a Google GenAI client instance using OPENAI_API_KEY from the environment."""
     _load_dotenv_if_present()
-    return OpenAI()
+    api_key = os.getenv("OPENAI_API_KEY") or None
+    return genai.Client(api_key=api_key)
+
+
+def _build_gemini_tools() -> list[types.Tool]:
+    """Convert tool definitions from tool_calling.py into Google GenAI FunctionDeclarations."""
+    declarations: list[types.FunctionDeclaration] = []
+    for tool_def in tools:
+        fn = tool_def.get("function", {})
+        declarations.append(
+            types.FunctionDeclaration(
+                name=fn["name"],
+                description=fn.get("description", ""),
+                parameters_json_schema=fn.get("parameters"),
+            )
+        )
+    return [types.Tool(function_declarations=declarations)]
 
 
 def _load_knowledge_base() -> str:
@@ -113,8 +131,10 @@ def handle_message(
     history: list[dict[str, Any]] | None = None,
     state: dict[str, Any] | None = None,
 ) -> str:
-    """Process one user turn with OpenAI Chat Completions and execute any requested tools."""
-    messages: list[Any] = [{"role": "system", "content": _build_system_prompt(state)}]
+    """Process one user turn with Google GenAI and execute any requested tools."""
+    contents: list[types.Content] = []
+    last_role: str | None = None
+    last_text = ""
 
     for msg in history or []:
         role = msg.get("role")
@@ -122,39 +142,86 @@ def handle_message(
             continue
         text = _normalize_content(msg.get("content"))
         if text:
-            messages.append({"role": role, "content": text})
+            genai_role = "model" if role == "assistant" else "user"
+            contents.append(types.Content(role=genai_role, parts=[types.Part.from_text(text=text)]))
+            last_role = role
+            last_text = text
 
     normalized_user_message = _normalize_content(user_message).strip()
-    if not (
-        messages
-        and messages[-1].get("role") == "user"
-        and messages[-1].get("content", "").strip() == normalized_user_message
-    ):
-        messages.append({"role": "user", "content": user_message})
+    if not (last_role == "user" and last_text.strip() == normalized_user_message):
+        contents.append(
+            types.Content(role="user", parts=[types.Part.from_text(text=normalized_user_message)])
+        )
 
-    client = _get_openai_client()
-    model = os.getenv("OPENAI_MODEL", DEFAULT_MODEL)
+    client = _get_genai_client()
+    model = os.getenv("OPENAI_MODEL") or MODEL
+    config = types.GenerateContentConfig(
+        system_instruction=_build_system_prompt(state),
+        tools=_build_gemini_tools(),
+    )
 
-    response = client.chat.completions.create(
+    response = client.models.generate_content(
         model=model,
-        messages=messages,
-        tools=tools,
+        contents=contents,
+        config=config,
     )
 
     for _ in range(MAX_TOOL_ROUNDS):
-        assistant_message = response.choices[0].message
-        if not assistant_message.tool_calls:
-            return (assistant_message.content or "").strip()
+        function_calls = response.function_calls or []
+        if not function_calls:
+            return (response.text or "").strip()
 
-        messages.append(assistant_message)
-        tool_messages = execute_tool_calls(assistant_message.tool_calls)
-        messages.extend(tool_messages)
+        candidate_content = response.candidates[0].content if response.candidates else None
+        if candidate_content is not None:
+            contents.append(candidate_content)
+        else:
+            contents.append(
+                types.Content(
+                    role="model",
+                    parts=[
+                        types.Part.from_function_call(
+                            name=fc.name,
+                            args=dict(fc.args or {}),
+                        )
+                        for fc in function_calls
+                    ],
+                )
+            )
 
-        response = client.chat.completions.create(
+        synthetic_tool_calls = [
+            {
+                "id": getattr(fc, "id", None) or f"call_{idx}_{fc.name}",
+                "function": {
+                    "name": fc.name,
+                    "arguments": json.dumps(dict(fc.args or {}), ensure_ascii=False),
+                },
+            }
+            for idx, fc in enumerate(function_calls)
+        ]
+        tool_messages = execute_tool_calls(synthetic_tool_calls)
+
+        response_parts = []
+        for fc, tool_msg in zip(function_calls, tool_messages):
+            raw_content = tool_msg.get("content", "")
+            try:
+                parsed_payload = json.loads(raw_content)
+                resp_dict = (
+                    parsed_payload if isinstance(parsed_payload, dict) else {"result": parsed_payload}
+                )
+            except json.JSONDecodeError:
+                resp_dict = {"result": raw_content}
+            response_parts.append(
+                types.Part.from_function_response(
+                    name=fc.name,
+                    response=resp_dict,
+                )
+            )
+
+        contents.append(types.Content(role="user", parts=response_parts))
+        response = client.models.generate_content(
             model=model,
-            messages=messages,
-            tools=tools,
+            contents=contents,
+            config=config,
         )
 
-    final_message = response.choices[0].message
-    return (final_message.content or "").strip()
+    return (response.text or "").strip()
