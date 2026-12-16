@@ -15,6 +15,7 @@ from typing import Any
 from google import genai
 from google.genai import types
 
+from logic.database import STATUS_IN_PROGRESS, normalize_status
 from tool_calling import execute_tool_calls, tools
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -118,17 +119,105 @@ def _build_system_prompt(state: dict[str, Any] | None = None) -> str:
    - לבדיקת תאריך בלבד: קרא ל-`check_date_availability`.
    - כאשר יש תאריך ופרטי אירוע (מיקום, כמות אורחים, סוג אירוע), או כשהלקוח משנה פרט כלשהו במהלך השיחה: קרא ל-`check_availability_and_rules`.
    - אם התאריך תפוס או שהאירוע אינו עומד בתנאי הסף (`is_valid: false`): הסבר זאת בנימוס ובבהירות, אל תיתן הצעת מחיר, הצע לבדוק תאריך חלופי אם יש גמישות, ושמור את הפנייה ב-`save_lead` עם `status="disqualified"` (אם אין שם לקוח עדיין השתמש ב-"זוג מתעניין").
+   - אם בהמשך אותה שיחה הלקוח מציע תאריך חלופי או מתקן פרטים ו-`check_availability_and_rules` מחזיר `is_valid: true`: המשך כרגיל לחישוב `calculate_quote` ובקש אישור להעברה למנהל.
    - רק לאחר ש-`check_availability_and_rules` החזיר `is_valid: true` ויש בידיך את כל פרטי התמחור (`date`, `location`, `guests_count`, `musical_style`, `band_size`, `sound_required` — ברירת מחדל true אם נדרשת הגברה): קרא ל-`calculate_quote`.
    - אם הלקוח מעדכן פרט כלשהו באמצע השיחה (תאריך, כמות אורחים, מיקום, גודל הרכב וכו') — הרץ מחדש את `check_availability_and_rules` ו-`calculate_quote`.
 3. שקיפות מחירים מבוקרת:
    - הצג ללקוח **אך ורק** את טווח המחיר המשוער (`customer_price_range`: `min_price` עד `max_price`), וציין שזו הערכה ראשונית בלבד ולא מחיר סופי.
    - **לעולם** אל תחשוף בפני הלקוח את `manager_exact_breakdown` או את המחיר המדויק למנהל, ואל תתחייב למחיר סופי קבוע.
 4. שמירת ליד והעברה למנהל:
-   - לאחר הצגת סיכום הפרטים וטווח המחיר המשוער, בקש אישור מהלקוח להעביר את הפנייה למנהל הלהקה.
+   - לאחר הצגת סיכום הפרטים וטווח המחיר המשוער, בקש אישור מהלקוח להעביר את הפנייה למנהל הלהקה. אל תקרא ל-`save_lead` עם `status="qualified"` לפני שהלקוח מאשר.
    - כשהלקוח מאשר, קרא ל-`save_lead` עם `status="qualified"`, פרטי `lead_input`, תמלול השיחה, תוצאות `backend_response` (כולל `customer_price_range` ו-`manager_exact_breakdown`), ו-`conversation_summary` תמציתי בעברית. אם חסר שם לקוח בשיחה השתמש ב-"זוג מתעניין".
 
 מסמכי הידע הרשמיים של הלהקה:
 {kb_text}{state_note}"""
+
+
+def _sync_state_from_tool_call(
+    state: dict[str, Any] | None,
+    func_name: str,
+    args: dict[str, Any],
+    result: Any,
+) -> None:
+    """Keep UI session state synchronized with AI tool invocations and outcomes."""
+    if state is None or not isinstance(result, dict):
+        return
+
+    if func_name == "check_date_availability":
+        if args.get("date"):
+            state["event_date"] = args["date"]
+        available = result.get("available")
+        if isinstance(available, bool):
+            state["is_valid"] = available
+            state["disqualification_reason"] = None if available else "התאריך תפוס ביומן."
+            if available:
+                state["lead_saved"] = False
+                state["lead_status"] = STATUS_IN_PROGRESS
+        return
+
+    if func_name == "check_availability_and_rules":
+        if args.get("date"):
+            state["event_date"] = args["date"]
+        if args.get("location"):
+            state["location"] = args["location"]
+        if args.get("guests_count") is not None:
+            state["guests_count"] = args["guests_count"]
+        if args.get("event_type"):
+            state["event_type"] = args["event_type"]
+        if "is_valid" in result:
+            is_valid = bool(result["is_valid"])
+            state["is_valid"] = is_valid
+            state["disqualification_reason"] = result.get("disqualification_reason")
+            if is_valid:
+                state["lead_saved"] = False
+                state["lead_status"] = STATUS_IN_PROGRESS
+            else:
+                state["last_quote"] = None
+        return
+
+    if func_name == "calculate_quote":
+        if args.get("date"):
+            state["event_date"] = args["date"]
+        if args.get("location"):
+            state["location"] = args["location"]
+        if args.get("guests_count") is not None:
+            state["guests_count"] = args["guests_count"]
+        if args.get("musical_style"):
+            state["musical_style"] = args["musical_style"]
+        if args.get("band_size") is not None:
+            state["band_size"] = args["band_size"]
+        if args.get("sound_required") is not None:
+            state["sound_required"] = bool(args["sound_required"])
+        if "customer_price_range" in result:
+            state["last_quote"] = result
+            state["lead_saved"] = False
+            state["lead_status"] = STATUS_IN_PROGRESS
+        return
+
+    if func_name == "save_lead" and result.get("saved"):
+        lead_input = args.get("lead_input") or {}
+        if args.get("client_name") and args["client_name"] not in ("זוג מתעניין", "לקוח בשיחה פעילה"):
+            state["client_name"] = args["client_name"]
+        if args.get("client_phone") or lead_input.get("client_phone"):
+            state["client_phone"] = args.get("client_phone") or lead_input.get("client_phone")
+        if lead_input.get("event_date"):
+            state["event_date"] = lead_input["event_date"]
+        if lead_input.get("city"):
+            state["location"] = lead_input["city"]
+        if lead_input.get("guests_count") is not None:
+            state["guests_count"] = lead_input["guests_count"]
+        if lead_input.get("event_type"):
+            state["event_type"] = lead_input["event_type"]
+        if lead_input.get("band_size") is not None:
+            state["band_size"] = lead_input["band_size"]
+        if lead_input.get("musical_style"):
+            state["musical_style"] = lead_input["musical_style"]
+        if lead_input.get("sound_required") is not None:
+            state["sound_required"] = bool(lead_input["sound_required"])
+        if args.get("conversation_summary"):
+            state["conversation_summary"] = args["conversation_summary"]
+        state["lead_saved"] = True
+        state["lead_status"] = normalize_status(args.get("status"))
 
 
 def handle_message(
@@ -203,7 +292,8 @@ def handle_message(
             }
             for idx, fc in enumerate(function_calls)
         ]
-        tool_messages = execute_tool_calls(synthetic_tool_calls)
+        session_id = (state or {}).get("session_id")
+        tool_messages = execute_tool_calls(synthetic_tool_calls, session_id=session_id)
 
         response_parts = []
         for fc, tool_msg in zip(function_calls, tool_messages):
@@ -215,6 +305,7 @@ def handle_message(
                 )
             except json.JSONDecodeError:
                 resp_dict = {"result": raw_content}
+            _sync_state_from_tool_call(state, fc.name, dict(fc.args or {}), resp_dict)
             response_parts.append(
                 types.Part.from_function_response(
                     name=fc.name,

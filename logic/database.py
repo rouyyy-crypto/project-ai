@@ -416,6 +416,7 @@ def upsert_in_progress_lead(
     conversation_stage: str,
     *,
     backend_response: dict[str, Any] | None = None,
+    reopen_if_cancelled: bool = False,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Create or update a live 'בתהליך' conversation record for a chat session."""
@@ -456,7 +457,13 @@ def upsert_in_progress_lead(
     if row is not None:
         lead_id = int(row[0])
         current_status = normalize_status(row[1])
-        next_status = STATUS_IN_PROGRESS if current_status == STATUS_IN_PROGRESS else current_status
+        if current_status == STATUS_IN_PROGRESS or (
+            reopen_if_cancelled and current_status == STATUS_CANCELLED
+        ):
+            next_status = STATUS_IN_PROGRESS
+        else:
+            next_status = current_status
+        clear_disq = reopen_if_cancelled and current_status == STATUS_CANCELLED
         cursor.execute(
             """
             UPDATE leads SET
@@ -467,6 +474,7 @@ def upsert_in_progress_lead(
                 max_price = COALESCE(?, max_price),
                 price_breakdown = COALESCE(?, price_breakdown),
                 conversation_summary = ?,
+                disqualification_reason = CASE WHEN ? THEN NULL ELSE disqualification_reason END,
                 guests_count = ?, musical_style = ?, band_size = ?,
                 sound_required = ?, updated_at = ?, conversation_stage = ?
             WHERE id_lead = ?
@@ -484,6 +492,7 @@ def upsert_in_progress_lead(
                 max_price,
                 breakdown_json,
                 conversation_summary,
+                1 if clear_disq else 0,
                 guests_count,
                 musical_style,
                 band_size,
@@ -534,6 +543,35 @@ def upsert_in_progress_lead(
     conn.commit()
     conn.close()
     return {"saved": True, "lead_id": lead_id}
+
+
+def update_lead_transcript(
+    session_id: str,
+    transcript: str | list[dict[str, Any]],
+    db_path: str | Path | None = None,
+) -> bool:
+    """Update chat_transcript for an existing session lead without changing its status."""
+    if not session_id:
+        return False
+    init_db(db_path)
+    resolved = get_db_path(db_path)
+    transcript_text = _format_transcript(transcript)
+    conn = sqlite3.connect(resolved)
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE leads
+        SET chat_transcript = ?, updated_at = ?
+        WHERE id_lead = (
+            SELECT id_lead FROM leads WHERE session_id = ? ORDER BY id_lead DESC LIMIT 1
+        )
+        """,
+        (transcript_text, _utc_now_iso(), session_id),
+    )
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
 
 
 def upsert_active_conversation_stub(session_id: str, state: dict[str, Any]) -> None:

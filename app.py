@@ -28,6 +28,7 @@ from logic.database import (
     init_db,
     save_lead,
     update_lead_status,
+    update_lead_transcript,
     upsert_in_progress_lead,
 )
 from logic.rules_engine import check_availability_and_rules
@@ -610,6 +611,8 @@ def _new_chat_state() -> dict[str, Any]:
         "is_valid": None,
         "disqualification_reason": None,
         "lead_saved": False,
+        "lead_status": STATUS_IN_PROGRESS,
+        "conversation_summary": "",
     }
 
 
@@ -862,6 +865,7 @@ def _preview_agent_reply(
         if not rule_res["is_valid"]:
             reason = rule_res["disqualification_reason"] or "חריגה מתנאי הסף."
             state["last_quote"] = None
+            state["lead_status"] = STATUS_CANCELLED
             if not state["lead_saved"]:
                 save_lead(
                     client_name=state.get("client_name") or "זוג מתעניין (תצוגת צ'אט)",
@@ -889,6 +893,8 @@ def _preview_agent_reply(
                     conversation_stage="נפסל / סונן (לא עומד בתנאים)",
                 )
                 state["lead_saved"] = True
+            state["lead_status"] = STATUS_READY
+                state["lead_status"] = STATUS_CANCELLED
 
             kb_notes = _kb_snippet_answer(user_message)
             msg = (
@@ -903,8 +909,11 @@ def _preview_agent_reply(
     replies.extend(_kb_snippet_answer(user_message))
 
     # 3. Date confirmed available but missing some mandatory details
-    if state["event_date"] and state["is_valid"] and not replies:
-        replies.append(f"📅 התאריך **{state['event_date']}** פנוי ביומן שלנו!")
+    if state["event_date"] and state["is_valid"]:
+        state["lead_saved"] = False
+        state["lead_status"] = STATUS_IN_PROGRESS
+        if not replies:
+            replies.append(f"📅 התאריך **{state['event_date']}** פנוי ביומן שלנו!")
 
     # 4. Confirmation to forward lead to band manager
     confirm_words = ("אשמח", "מאשר", "תשלח", "שיחזור אלינו", "לסגור", "להעביר למנהל", "מעולה, תודה")
@@ -936,6 +945,7 @@ def _preview_agent_reply(
                 conversation_stage="אושר והועבר למנהל",
             )
             state["lead_saved"] = True
+            state["lead_status"] = STATUS_READY
         return (
             "נהדר! ✅ העברתי את פרטי האירוע, סיכום השיחה והמפרט אל מנהל הלהקה.\n"
             "המנהל יעבור על הפרטים ויחזור אליכם בהקדם עם הצעה מסודרת וסופית."
@@ -1036,10 +1046,13 @@ def on_customer_send(
                 "sound_required": state.get("sound_required", True),
             },
             transcript=updated_history,
-            conversation_summary=_build_conversation_summary(state),
+            conversation_summary=state.get("conversation_summary") or _build_conversation_summary(state),
             conversation_stage=_determine_conversation_stage(state),
             backend_response=state.get("last_quote"),
+            reopen_if_cancelled=bool(state.get("is_valid")),
         )
+    else:
+        update_lead_transcript(state["session_id"], updated_history)
 
     return "", updated_history, state
 

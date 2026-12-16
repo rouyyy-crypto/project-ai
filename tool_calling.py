@@ -440,7 +440,11 @@ def _extract_tool_call_fields(tool_call: Any) -> tuple[str, str, str]:
     )
 
 
-def execute_tool_calls(tool_calls: list[Any]) -> list[dict[str, str]]:
+def execute_tool_calls(
+    tool_calls: list[Any],
+    *,
+    session_id: str | None = None,
+) -> list[dict[str, str]]:
     """Execute OpenAI tool calls safely and return properly formatted tool-role messages."""
     tool_messages: list[dict[str, str]] = []
 
@@ -481,6 +485,8 @@ def execute_tool_calls(tool_calls: list[Any]) -> list[dict[str, str]]:
 
         try:
             prepared_args = _validate_and_prepare_args(func_name, parsed_args)
+            if func_name == "save_lead" and session_id and not prepared_args.get("session_id"):
+                prepared_args["session_id"] = session_id
             result = name2func[func_name](**prepared_args)
             content = json.dumps(result, ensure_ascii=False)
         except (ValueError, TypeError, KeyError, sqlite3.Error, OSError) as exc:
