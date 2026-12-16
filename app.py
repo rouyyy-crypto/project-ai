@@ -835,10 +835,15 @@ def _preview_agent_reply(
         from agents.orchestrator import _load_dotenv_if_present, handle_message  # type: ignore[import-not-found]
 
         _load_dotenv_if_present()
-        if os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_ADMIN_KEY"):
+        if (
+            os.getenv("GEMINI_API_KEY")
+            or os.getenv("GOOGLE_API_KEY")
+            or os.getenv("OPENAI_API_KEY")
+            or os.getenv("OPENAI_ADMIN_KEY")
+        ):
             return handle_message(user_message, history, state)
-    except ImportError:
-        pass
+    except ImportError as exc:
+        print(f"[app.py] Falling back to preview adapter (orchestrator unavailable): {exc}")
 
     params_changed = _extract_state_updates(user_message, state)
     replies: list[str] = []

@@ -44,9 +44,14 @@ def _load_dotenv_if_present() -> None:
 
 
 def _get_genai_client() -> genai.Client:
-    """Create a Google GenAI client instance using OPENAI_API_KEY from the environment."""
+    """Create a Google GenAI client instance using Gemini/OpenAI env key."""
     _load_dotenv_if_present()
-    api_key = os.getenv("OPENAI_API_KEY") or None
+    api_key = (
+        os.getenv("GEMINI_API_KEY")
+        or os.getenv("GOOGLE_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or None
+    )
     return genai.Client(api_key=api_key)
 
 
