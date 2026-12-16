@@ -43,6 +43,7 @@ INITIAL_BOT_MESSAGE = (
 
 QUICK_START_OPTIONS: list[tuple[str, str]] = [
     ("💍 חתונה", "מדובר בחתונה, נשמח לבדוק פרטים והצעה ראשונית."),
+    ("💑 השארת שם הזוג וטלפון", "נשמח להשאיר את שמות הזוג ופרטי קשר לחזרה."),
     ("🎉 בר/בת מצווה או אירוע חברה", "מדובר באירוע בר מצווה / אירוע חברה, מה האפשרויות?"),
     ("🔊 הגברה ומפרט טכני", "האם אתם עושים הגברה גם בכסא כלה וגם בחופה בנוסף לבמה המרכזית?"),
     ("🎵 שיר חופה מיוחד ורפרטואר", "האם אתם מכינים עיבודים מיוחדים לשיר כניסת כלה לחופה?"),
@@ -750,9 +751,41 @@ def _extract_state_updates(text: str, state: dict[str, Any]) -> bool:
     if phone_match:
         state["client_phone"] = phone_match.group(1)
 
-    name_match = re.search(r"(?:שמי|קוראים לי|אני)\s+([א-ת]{2,}(?:\s+[א-ת]{2,})?)", text)
-    if name_match and not any(w in name_match.group(1) for w in ("מתעניינים", "רוצה", "שואל")):
-        state["client_name"] = name_match.group(1).strip()
+    _NON_NAME_WORDS = (
+        "מתעניינים",
+        "מתעניין",
+        "רוצה",
+        "רוצים",
+        "שואל",
+        "שואלים",
+        "מחפש",
+        "מחפשים",
+        "בודק",
+        "בודקים",
+        "חושב",
+        "מעוניין",
+        "מעוניינים",
+        "שמח",
+        "אשמח",
+        "נשמח",
+    )
+    couple_match = re.search(
+        r"(?:אנחנו|שמנו|השמות שלנו|שמות הזוג|הזוג)\s*:?\s*([א-ת]{2,}\s+ו[א-ת]{2,})",
+        text,
+    )
+    if couple_match:
+        candidate = couple_match.group(1).strip()
+        if not any(w in candidate.split() for w in _NON_NAME_WORDS):
+            state["client_name"] = candidate
+    else:
+        name_match = re.search(
+            r"(?:שמי|קוראים לי|קוראים לנו|אני)\s+([א-ת]{2,}(?:\s+ו[א-ת]{2,}|\s+[א-ת]{2,})?)",
+            text,
+        )
+        if name_match:
+            candidate = name_match.group(1).strip()
+            if not any(w in candidate.split() for w in _NON_NAME_WORDS):
+                state["client_name"] = candidate
 
     return changed
 
@@ -893,7 +926,6 @@ def _preview_agent_reply(
                     conversation_stage="נפסל / סונן (לא עומד בתנאים)",
                 )
                 state["lead_saved"] = True
-            state["lead_status"] = STATUS_READY
                 state["lead_status"] = STATUS_CANCELLED
 
             kb_notes = _kb_snippet_answer(user_message)
@@ -1003,6 +1035,8 @@ def _preview_agent_reply(
         missing.append("כמות אורחים משוערת")
     if not state["band_size"]:
         missing.append("גודל הרכב מועדף (למשל הרכב מינימלי של 5 נגנים או מורחב)")
+    if not state["client_name"]:
+        missing.append("שמות הזוג (למשל: נועם ותמר)")
 
     if missing:
         replies.append(
