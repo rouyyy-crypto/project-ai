@@ -1,1 +1,1 @@
-"""Agents module: AI orchestration, LLM conversation, and RAG engine."""
+"""Agents module: AI orchestration, full-context KB grounding, and tool execution."""

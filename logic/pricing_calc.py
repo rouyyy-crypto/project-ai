@@ -19,7 +19,7 @@ from logic.database import get_db_path
 
 _DEFAULT_PRICING_CONFIG: dict[str, Any] = {
     "base_rate_per_musician": 1200.0,
-    "management_fee": 2300.0,
+    "management_fee": 2100.0,
     "sound_total_fee": 3000.0,
     "travel_tiers": {
         "tier_1_local": 0.0,
@@ -30,9 +30,9 @@ _DEFAULT_PRICING_CONFIG: dict[str, Any] = {
         "peak_multiplier": 1.05,
         "winter_discount_multiplier": 0.90,
         "standard_multiplier": 1.00,
-        "peak_months": [2, 3, 4, 8, 9, 10],
-        "winter_months": [11, 12, 1],
-        "standard_months": [5, 6, 7],
+        "peak_months": [3, 4, 8, 9],
+        "winter_months": [11, 12, 1, 2],
+        "standard_months": [5, 6, 7, 10],
     },
     "customer_range_min_offset": 700.0,
     "customer_range_max_offset": 500.0,
@@ -46,7 +46,7 @@ def _get_config_path() -> Path:
     return Path(__file__).resolve().parent / "rules_config.json"
 
 
-def _load_pricing_config() -> dict[str, Any]:
+def load_pricing_config() -> dict[str, Any]:
     """Load the pricing section from rules_config.json with safe defaults."""
     config = dict(_DEFAULT_PRICING_CONFIG)
     config_path = _get_config_path()
@@ -59,6 +59,9 @@ def _load_pricing_config() -> dict[str, Any]:
         except (json.JSONDecodeError, OSError):
             pass
     return config
+
+
+_load_pricing_config = load_pricing_config
 
 
 def _normalize_requested_musicians(
@@ -193,8 +196,8 @@ def _get_seasonal_multiplier(date_str: str, seasonal_cfg: dict[str, Any]) -> flo
     parsed = datetime.strptime(date_str.strip(), "%Y-%m-%d")
     month = parsed.month
 
-    peak_months = set(seasonal_cfg.get("peak_months", [2, 3, 4, 8, 9, 10]))
-    winter_months = set(seasonal_cfg.get("winter_months", [11, 12, 1]))
+    peak_months = set(seasonal_cfg.get("peak_months", [3, 4, 8, 9]))
+    winter_months = set(seasonal_cfg.get("winter_months", [11, 12, 1, 2]))
 
     if month in peak_months:
         return float(seasonal_cfg.get("peak_multiplier", 1.05))
@@ -231,7 +234,7 @@ def calculate_quote(
     resolved_db = get_db_path(db_path)
 
     base_rate = float(config.get("base_rate_per_musician", 1200.0))
-    management_fee = float(config.get("management_fee", 2300.0))
+    management_fee = float(config.get("management_fee", 2100.0))
     sound_total_fee = float(config.get("sound_total_fee", 3000.0))
     travel_tiers = config.get("travel_tiers", {})
     seasonal_cfg = config.get("seasonal_adjustments", {})

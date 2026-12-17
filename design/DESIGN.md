@@ -1,7 +1,7 @@
 # System Design & MVP Boundaries: Hybrid AI Booking Agent for Wedding Bands
 
 > **CRITICAL DIRECTIVE FOR AI CODING ASSISTANTS:**
-> This document defines the strict scope, architecture, file structure, and operational rules for our Minimum Viable Product (MVP). Do **not** introduce out-of-scope features, external live APIs (e.g., Google Calendar, Google Maps, WhatsApp), or multi-tenant SaaS abstractions. Maintain strict separation between **Generative AI (natural language & RAG)** and **Deterministic Python Logic (availability, disqualification rules, & pricing calculations)**.
+> This document defines the strict scope, architecture, file structure, and operational rules for our Minimum Viable Product (MVP). Do **not** introduce out-of-scope features, external live APIs (e.g., Google Calendar, Google Maps, WhatsApp), or multi-tenant SaaS abstractions. Maintain strict separation between **Generative AI (natural language, full-context document grounding, & tool orchestration)** and **Deterministic Python Logic (availability, disqualification rules, & pricing calculations)**.
 
 ---
 
@@ -51,7 +51,7 @@ The codebase is divided into 3 decoupled modules to prevent merge conflicts and 
 
 | Module & Directory | Core Responsibility | Required Tool Types / Mechanisms (Abstract) | Specific Responsibilities & Constraints |
 | :--- | :--- | :--- | :--- |
-| **1. AI & RAG Engine**<br>(`agents/`) | Conversational flow, entity extraction, knowledge retrieval, and tool invocation. | • **Conversational LLM:** For Hebrew NLU, persona adherence, and structured entity extraction.<br>• **Multi-Turn Memory Management:** State tracking across conversation turns.<br>• **Semantic Search / Vector Store (RAG):** Local embedding & retrieval over band knowledge docs.<br>• **Function / Tool Calling:** Structured interface to trigger deterministic backend functions. | • Must enforce strict grounding in `data/` documents.<br>• Must never calculate prices internally; must delegate to `logic/` tools. |
+| **1. AI & Knowledge Grounding Engine**<br>(`agents/` & `tool_calling.py`) | Conversational flow, entity extraction, full-context document grounding, and tool invocation. | • **Conversational LLM:** For Hebrew NLU, persona adherence, and structured entity extraction.<br>• **Multi-Turn Memory Management:** Clean conversation history plus per-turn `<session_state>` context injection.<br>• **Full-Context Prompt Grounding:** Auto-discovers and mtime-caches `data/*.txt` inside explicit `<knowledge_base>` delimiters within a static `system_instruction` (enabling Gemini implicit prefix caching).<br>• **Function / Tool Calling:** Structured interface to trigger deterministic backend functions, including read-only reference lookups (`lookup_band_resources`). | • Must enforce strict grounding in `data/` documents.<br>• Must never calculate prices internally or expose private musician PII (`phone`, `address`); must delegate to `logic/` tools. |
 | **2. Business Logic & Data**<br>(`logic/`) | Deterministic rules evaluation, availability checking, pricing math, and persistence. | • **Relational Database Engine:** Lightweight local SQL storage for calendar dates, pricing tables, and leads.<br>• **Externalized Rules Configuration:** Declarative config file (JSON) for flexible threshold/disqualification rules.<br>• **Deterministic Calculation Engine:** Pure mathematical functions for travel, lineup, sound, and seasonal pricing. | • Must return structured, predictable outputs (e.g., pass/fail + reason, price range + exact breakdown).<br>• Must handle edge cases (e.g., mid-conversation date/guest updates). |
 | **3. Frontend & Showcase**<br>(`app.py`) | User interfaces for both customer interaction and manager lead review. | • **Python Web UI Framework:** Gradio multi-route app (`/` for direct Customer Chat link, `/manager` for Band Manager CRM Dashboard).<br>• **Session State Management:** Preserving chat history per user session.<br>• **Tabular Data Viewer & KPI Summary:** Displaying summary statistics cards by lead status, live database records (including `מס' נגנים`), conversation summary/transcript, customer price range, and manager exact cost breakdown. | • Must expose a direct shareable Customer Chat route (`/`) with a unified single-viewport WhatsApp-style RTL chat (internal chat scroll only) and a collapsible "כפתורים מהירים" toggle for optional quick-reply starter buttons (no mandatory pre-chat form).<br>• Must expose a dedicated `/manager` CRM Dashboard route displaying **בתהליך** (active in-progress conversations), **מוכנות** (qualified/pending approval), **סגורות** (closed by manager), and **מבוטלות** (disqualified) leads.<br>• Must support zero-cost cloud deployment. |
 
@@ -62,30 +62,37 @@ The codebase is divided into 3 decoupled modules to prevent merge conflicts and 
 All new files and refactoring must strictly adhere to this directory layout:
 
 ```text
-wedding-band-ai-agent/
+project-ai/
 ├── app.py                  # Entry point: Gradio multi-route UI (/ Customer Chat + /manager CRM Dashboard)
+├── tool_calling.py         # Tool schemas, argument validation, and execution dispatch
 ├── .env                    # API keys (Excluded from Git via .gitignore)
-├── requirements.txt        # Python dependencies
-├── README.md               # Project documentation, architecture diagram, and business overview
+├── pyproject.toml          # Project metadata and Python dependencies (uv)
+├── uv.lock                 # Locked dependency graph
+├── README.md               # Project documentation
 │
 ├── design/
-│   └── DESIGN.md           # This architectural boundary & guidelines document
+│   ├── DESIGN.md           # This architectural boundary & guidelines document
+│   ├── GRAND_VISION.md     # Long-term multi-tenant SaaS vision (out of MVP scope)
+│   └── scenarios.md        # Concrete E2E verification scenarios
 │
-├── agents/                 # Module 1: AI & RAG
-│   ├── orchestrator.py     # Conversation management, System Prompt, and Tool Calling execution
-│   └── rag_engine.py       # Document loading, chunking, and local vector search
+├── agents/                 # Module 1: AI & Full-Context Grounding
+│   └── orchestrator.py     # Conversation management, static cached System Prompt, and Tool Calling loop
 │
 ├── logic/                  # Module 2: Deterministic Code & Data
-│   ├── database.py         # Relational DB operations (calendar, pricing lookup, lead persistence)
+│   ├── database.py         # Relational SQLite operations (calendar, read-only lookups, lead persistence)
 │   ├── rules_engine.py     # Date availability check & threshold disqualification logic
 │   ├── pricing_calc.py     # Deterministic price calculation (range for client, exact for manager)
-│   └── rules_config.json   # Configurable disqualification thresholds and base pricing parameters
+│   ├── rules_config.json   # Authoritative disqualification thresholds and pricing parameters
+│   └── seed_data.py        # Idempotent reference data & test-calendar seeder
 │
-└── data/                   # Domain Knowledge Base for RAG
+└── data/                   # Domain Knowledge Base (Full-Context Grounding)
     ├── repertoire.txt      # Song lists and supported musical genres
     ├── tech_specs.txt      # Sound, lighting, stage, and power specifications
     └── faq.txt             # Common couple FAQs and operational policies
 ```
+
+> **Architectural Rationale — Full-Context Grounding vs. Vector RAG:**
+> For the current single-tenant MVP, the entire `data/*.txt` knowledge base is ~12 KB (~20.7 KB UTF-8 across three cohesive Markdown files). `agents/orchestrator.py` intentionally injects the full corpus inside `<knowledge_base>` delimiters in a static, mtime-cached `system_instruction` rather than splitting it into chunks inside a vector database. This guarantees 100% recall across overlapping Hebrew topics, avoids chunk-boundary loss, eliminates embedding API latency and re-indexing drift, and allows Gemini implicit prefix caching. Conventional chunking, embeddings, vector databases (a future `rag_engine.py`), and hybrid retrieval are intentionally deferred until corpus size or multi-tenant isolation demonstrates a clear need.
 
 ---
 

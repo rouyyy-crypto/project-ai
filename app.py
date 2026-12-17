@@ -9,8 +9,10 @@ Routes:
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ from logic.database import (
     get_lead_by_id,
     get_lead_statistics,
     get_leads,
+    get_venues,
     init_db,
     save_lead,
     update_lead_status,
@@ -34,6 +37,7 @@ from logic.database import (
 from logic.rules_engine import check_availability_and_rules
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
+RULES_CONFIG_PATH = Path(__file__).resolve().parent / "logic" / "rules_config.json"
 
 INITIAL_BOT_MESSAGE = (
     "שלום וברוכים הבאים! 🎶 אני העוזר הדיגיטלי של להקת האירועים שלנו.\n"
@@ -617,6 +621,18 @@ def _new_chat_state() -> dict[str, Any]:
     }
 
 
+def _load_rules_config() -> dict[str, Any]:
+    """Load rules_config.json as the authoritative fallback source for pricing and rules."""
+    if RULES_CONFIG_PATH.is_file():
+        try:
+            raw = json.loads(RULES_CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except (json.JSONDecodeError, OSError):
+            pass
+    return {}
+
+
 def _mock_calculate_quote(
     date: str,
     location: str,
@@ -625,30 +641,69 @@ def _mock_calculate_quote(
     band_size: int,
     sound_required: bool,
 ) -> dict[str, Any]:
-    """Fallback deterministic quote matching DESIGN.md Section 9 until logic/pricing_calc.py is ready."""
-    base_musicians_cost = band_size * 1200
-    management_fee = 2300
-    normalized_loc = (location or "").strip().lower()
-    travel_surcharge = 0 if any(k in normalized_loc for k in ("ירושלים", "jerusalem")) else 800
-    sound_equipment_cost = 3000 if sound_required else 0
-    seasonal_adjustment = 0
-    total_exact_price = (
-        base_musicians_cost
-        + management_fee
-        + travel_surcharge
-        + sound_equipment_cost
-        + seasonal_adjustment
-    )
+    """Fallback deterministic quote aligned with logic/rules_config.json and venues DB."""
+    from datetime import datetime
+
+    cfg = _load_rules_config().get("pricing", {})
+    base_rate = float(cfg.get("base_rate_per_musician", 1200.0))
+    management_fee = float(cfg.get("management_fee", 2100.0))
+    sound_total_fee = float(cfg.get("sound_total_fee", 3000.0))
+    travel_tiers = cfg.get("travel_tiers", {})
+    seasonal_cfg = cfg.get("seasonal_adjustments", {})
+    min_offset = float(cfg.get("customer_range_min_offset", 700.0))
+    max_offset = float(cfg.get("customer_range_max_offset", 500.0))
+
+    base_musicians_cost = float(band_size) * base_rate
+    tier_map = {
+        1: float(travel_tiers.get("tier_1_local", 0.0)),
+        2: float(travel_tiers.get("tier_2_central", 800.0)),
+        3: float(travel_tiers.get("tier_3_remote", 1600.0)),
+    }
+
+    cleaned_loc = (location or "").strip()
+    lowered_loc = cleaned_loc.lower()
+    travel_surcharge: float | None = None
+    for venue in get_venues(limit=100):
+        v_name = (venue.get("venue_name") or "").strip()
+        v_addr = (venue.get("address") or "").strip()
+        if cleaned_loc and (
+            cleaned_loc == v_name
+            or cleaned_loc == v_addr
+            or (len(cleaned_loc) >= 2 and (v_name in cleaned_loc or cleaned_loc in v_name or v_addr in cleaned_loc or cleaned_loc in v_addr))
+        ):
+            travel_surcharge = tier_map.get(int(venue["distance_category"]), 0.0)
+            break
+    if travel_surcharge is None:
+        if any(k in lowered_loc for k in ("ירושלים", "jerusalem")):
+            travel_surcharge = tier_map[1]
+        else:
+            travel_surcharge = 0.0
+
+    sound_equipment_cost = sound_total_fee if sound_required else 0.0
+    subtotal = base_musicians_cost + management_fee + travel_surcharge + sound_equipment_cost
+
+    multiplier = float(seasonal_cfg.get("standard_multiplier", 1.0))
+    try:
+        month = datetime.strptime(date.strip(), "%Y-%m-%d").month
+        if month in set(seasonal_cfg.get("peak_months", [3, 4, 8, 9])):
+            multiplier = float(seasonal_cfg.get("peak_multiplier", 1.05))
+        elif month in set(seasonal_cfg.get("winter_months", [11, 12, 1, 2])):
+            multiplier = float(seasonal_cfg.get("winter_discount_multiplier", 0.90))
+    except (ValueError, TypeError):
+        pass
+
+    seasonal_adjustment = round(subtotal * (multiplier - 1.0), 2)
+    total_exact_price = round(subtotal + seasonal_adjustment, 2)
     return {
         "customer_price_range": {
-            "min_price": max(0, total_exact_price - 700),
-            "max_price": total_exact_price + 500,
+            "min_price": round(max(0.0, total_exact_price - min_offset), 2),
+            "max_price": round(total_exact_price + max_offset, 2),
         },
         "manager_exact_breakdown": {
-            "base_musicians_cost": base_musicians_cost,
-            "management_fee": management_fee,
-            "travel_surcharge": travel_surcharge,
-            "sound_equipment_cost": sound_equipment_cost,
+            "base_musicians_cost": round(base_musicians_cost, 2),
+            "management_fee": round(management_fee, 2),
+            "travel_surcharge": round(travel_surcharge, 2),
+            "sound_equipment_cost": round(sound_equipment_cost, 2),
             "seasonal_adjustment": seasonal_adjustment,
             "total_exact_price": total_exact_price,
         },
@@ -694,8 +749,76 @@ def _parse_and_normalize_date(text: str) -> str | None:
     return None
 
 
+_COMMON_CITIES: tuple[str, ...] = (
+    "ירושלים",
+    "תל אביב",
+    "חיפה",
+    "ראשון לציון",
+    "פתח תקווה",
+    "אשדוד",
+    "נתניה",
+    "באר שבע",
+    "מודיעין",
+    "רעננה",
+    "חדרה",
+    "נס ציונה",
+    "הרצליה",
+    "רחובות",
+)
+
+
+def _get_known_locations() -> list[str]:
+    """Return known venue names and cities derived from the venues DB table + major cities."""
+    candidates: set[str] = set(_COMMON_CITIES)
+    for venue in get_venues(limit=100):
+        for field in ("venue_name", "address"):
+            val = (venue.get(field) or "").strip()
+            if len(val) >= 2:
+                candidates.add(val)
+                # Also index base name before parenthetical city, e.g. "גאיה (חדרה)" -> "גאיה"
+                if "(" in val:
+                    base = val.split("(", 1)[0].strip()
+                    if len(base) >= 2:
+                        candidates.add(base)
+    return sorted(candidates, key=len, reverse=True)
+
+
+def _get_event_type_candidates() -> list[tuple[str, str]]:
+    """Derive supported event types from rules_config.json alongside common Hebrew aliases."""
+    supported = _load_rules_config().get("thresholds", {}).get("supported_event_types", [])
+    pairs: list[tuple[str, str]] = [("מתחתנים", "חתונה")]
+    for ev in supported:
+        if isinstance(ev, str) and ev.strip():
+            pairs.append((ev.strip(), ev.strip()))
+    # Unsupported common event types so rules_engine can evaluate and reject cleanly if asked
+    for unsupported in ("מסיבת רווקות", "מסיבת רווקים", "הופעה פתוחה", "פסטיבל"):
+        pairs.append((unsupported, unsupported))
+    return sorted(pairs, key=lambda pair: len(pair[0]), reverse=True)
+
+
+_AMBIGUOUS_VENUE_NAMES: frozenset[str] = frozenset({"ארץ", "יער"})
+
+
+def _match_location_in_text(text: str, loc: str) -> bool:
+    """Match a venue or city name using Hebrew word/prefix boundaries to avoid substring false positives."""
+    if loc in _AMBIGUOUS_VENUE_NAMES:
+        # Short common Hebrew nouns ("ארץ", "יער") only match when explicitly framed as a venue.
+        return bool(
+            re.search(
+                rf"(?<!\w)[בלמ]?(?:אולמי|אולם|גן אירועים|גני|גן|מתחם)\s+{re.escape(loc)}(?!\w)",
+                text,
+            )
+        )
+    return bool(
+        re.search(
+            rf"(?<!\w)(?:[הוובלמכש]{{0,2}}-?)?{re.escape(loc)}(?!\w)",
+            text,
+        )
+    )
+
+
 def _extract_state_updates(text: str, state: dict[str, Any]) -> bool:
-    """Extract simple event parameters from Hebrew message; returns True if quote params changed."""
+    """Extract event parameters from Hebrew message using DB venues & rules_config.json."""
     changed = False
 
     extracted_date = _parse_and_normalize_date(text)
@@ -714,36 +837,39 @@ def _extract_state_updates(text: str, state: dict[str, Any]) -> bool:
             state["guests_count"] = new_guests
             changed = True
 
-    for keyword, canonical in [
-        ("חתונה", "חתונה"),
-        ("מתחתנים", "חתונה"),
-        ("בר מצווה", "בר מצווה"),
-        ("בת מצווה", "בת מצווה"),
-        ("אירוע חברה", "אירוע חברה"),
-        ("אירוע פרטי", "אירוע פרטי"),
-    ]:
+    for keyword, canonical in _get_event_type_candidates():
         if keyword in text and state["event_type"] != canonical:
             state["event_type"] = canonical
             changed = True
             break
 
-    for city in ("ירושלים", "תל אביב", "מודיעין", "רעננה", "פתח תקווה", "אשדוד", "חיפה", "חדרה", "נס ציונה"):
-        if city in text and state["location"] != city:
-            state["location"] = city
+    for loc in _get_known_locations():
+        if _match_location_in_text(text, loc) and state["location"] != loc:
+            state["location"] = loc
             changed = True
             break
 
-    for style in ("ישראלי-חסידי", "חסידי", "ישראלי", "מזרחי", "כלייזמר", "ג'אז"):
+    for style in ("ישראלי-חסידי", "יהודי-חסידי", "חסידי", "יהודי", "ישראלי", "מזרחי", "כלייזמר", "פיוטים"):
         if style in text and state["musical_style"] != style:
             state["musical_style"] = style
             changed = True
             break
 
-    if any(k in text for k in ("מינימלי", "5 נגנים", "חמישייה")):
+    band_num_match = re.search(r"(?:^|[^\d])([3-9]|1[0-2])\s*נגנים", text)
+    if band_num_match:
+        parsed_size = int(band_num_match.group(1))
+        if state["band_size"] != parsed_size:
+            state["band_size"] = parsed_size
+            changed = True
+    elif any(k in text for k in ("הרכב מצומצם", "הרכב אינטימי", "שלישייה")):
+        if state["band_size"] != 3:
+            state["band_size"] = 3
+            changed = True
+    elif any(k in text for k in ("מינימלי", "חמישייה")):
         if state["band_size"] != 5:
             state["band_size"] = 5
             changed = True
-    elif any(k in text for k in ("6 נגנים", "שישייה", "להוסיף נגן", "להוסיף גם כינור", "נגן סולו נוסף")) and state["band_size"] != 6:
+    elif any(k in text for k in ("שישייה", "להוסיף נגן", "להוסיף גם כינור", "נגן סולו נוסף")) and state["band_size"] != 6:
         state["band_size"] = 6
         changed = True
 
@@ -831,30 +957,296 @@ def _build_conversation_summary(state: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
+_OFFLINE_KB_LOCK = threading.Lock()
+_OFFLINE_KB_CACHE: dict[str, Any] = {"signature": None, "sections": []}
+
+_HEBREW_STOPWORDS = {
+    "את",
+    "אתם",
+    "אנחנו",
+    "אני",
+    "הוא",
+    "היא",
+    "הם",
+    "הן",
+    "זה",
+    "זאת",
+    "של",
+    "על",
+    "עם",
+    "אל",
+    "אם",
+    "כי",
+    "גם",
+    "רק",
+    "או",
+    "לא",
+    "כן",
+    "יש",
+    "אין",
+    "מה",
+    "מי",
+    "איך",
+    "מתי",
+    "איפה",
+    "כמה",
+    "למה",
+    "האם",
+    "אפשר",
+    "יכול",
+    "יכולים",
+    "רוצה",
+    "רוצים",
+    "צריך",
+    "צריכים",
+    "בבקשה",
+    "תודה",
+    "שלום",
+    "היי",
+    "לי",
+    "לנו",
+    "לכם",
+    "שלי",
+    "שלנו",
+    "שלכם",
+    "בנוסף",
+    "לגבי",
+    "עבור",
+}
+
+# Generic domain nouns that appear across almost every KB section and should not drive topic matching alone
+_GENERIC_DOMAIN_TOKENS = {
+    "אירוע",
+    "אירועים",
+    "חתונה",
+    "חתונות",
+    "להקה",
+    "להקת",
+    "זוג",
+    "זוגות",
+    "ערב",
+    "אולם",
+    "אולמות",
+    "מוזיקה",
+    "מוזיקלי",
+    "מוזיקלית",
+    "אורח",
+    "אורחים",
+    "קהל",
+    "חברים",
+}
+
+_TOPIC_HINTS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("טווח נגנים", "גדלי הרכבים", "כמה נגנים", "אפשרויות הרכב", "הרכב בסיסי", "הרכב מורחב", "כלי סולו", "קלרינט", "כינור", "סקסופון", "קמנצ'ה", "קמנצה", "קאנון", "דג'מבה"),
+        ("הרכב", "כלי נגינה", "סולו", "מצומצם"),
+    ),
+    (
+        ("הגברה", "סאונד", "כסא כלה", "כיסא כלה", "חופה", "חשמל", "במה", "דציבל", "רעש", "ווליום", "עוצמה", "שעות", "הארכה", "חצי שעה"),
+        ("הגברה", "סאונד", "במה", "דציבל", "לוח זמנים", "ווליום"),
+    ),
+    (
+        ("רפרטואר", "שיר", "שירים", "עיבוד", "עיבודים", "כניסת כלה", "סגנון", "זום", "טופס", "בקשות"),
+        ("רפרטואר", "שירים", "תיאום מוזיקלי", "זהות מוזיקלית"),
+    ),
+    (
+        ("תשלום", "מקדמה", "מזומן", "העברה", "ביטול", "ביטולים", "כוח עליון", "מלחמה"),
+        ("תשלומים", "מקדמה", "ביטולים"),
+    ),
+    (
+        ("מעורב", "נפרדת", "הרקדה", "דתיים", "חילוניים", "מחליף", "גיבוי", "מילואים", "חולה", "כשרות", "שולחן ספקים", "מנות ספקים", "אוכל", "ארוחה"),
+        ("גיבוי", "הרקדה", "כשרות", "מעורב"),
+    ),
+)
+
+_OFFLINE_KB_FALLBACK_NOTICE = (
+    "ℹ️ לא מצאתי סעיף מתאים מספיק במסמכי הידע הרשמיים של הלהקה עבור השאלה הזו במצב לא-מקוון.\n"
+    "כדי לא למסור מידע חלקי או שגוי, אשמח אם תחדדו את השאלה (למשל לגבי הרכבים וכלי נגינה, "
+    "הגברה ומפרט טכני, רפרטואר ושירים מיוחדים, מדיניות תשלום/ביטולים או כשרות וגיבוי) — "
+    "או שתשאירו פרטים ונעביר למנהל הלהקה."
+)
+
+
+def _tokenize_hebrew(text: str) -> set[str]:
+    """Extract normalized Hebrew/alphanumeric tokens, adding prefix-stripped stems."""
+    raw_tokens = re.findall(r"[\w\"׳״']+", (text or "").lower())
+    tokens: set[str] = set()
+    for tok in raw_tokens:
+        cleaned = tok.strip("\"'׳״.,!?;:()[]")
+        if len(cleaned) < 2 or cleaned in _HEBREW_STOPWORDS or cleaned in _GENERIC_DOMAIN_TOKENS:
+            continue
+        stripped = cleaned[1:] if (len(cleaned) >= 4 and cleaned[0] in {"ה", "ו", "ב", "ל", "מ", "כ", "ש"}) else ""
+        if stripped and stripped in _GENERIC_DOMAIN_TOKENS:
+            continue
+        tokens.add(cleaned)
+        if stripped and stripped not in _HEBREW_STOPWORDS:
+            tokens.add(stripped)
+    return tokens
+
+
+def _flush_kb_section(
+    sections: list[dict[str, str]],
+    filename: str,
+    title: str,
+    body_lines: list[str],
+) -> None:
+    """Append a parsed Markdown KB section if it has non-empty body text."""
+    body = "\n".join(body_lines).strip()
+    if body and body != "---":
+        sections.append({"file": filename, "title": title, "body": body})
+
+
+def _load_kb_sections() -> list[dict[str, str]]:
+    """Auto-discover and parse data/*.txt Markdown sections with mtime-based cache invalidation."""
+    if not DATA_DIR.is_dir():
+        return []
+
+    txt_files = sorted(p for p in DATA_DIR.glob("*.txt") if p.is_file())
+    sig_items: list[tuple[str, int, int]] = []
+    for file_path in txt_files:
+        try:
+            st = file_path.stat()
+            sig_items.append((file_path.name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    signature = tuple(sig_items)
+
+    with _OFFLINE_KB_LOCK:
+        if _OFFLINE_KB_CACHE["signature"] == signature:
+            return list(_OFFLINE_KB_CACHE["sections"])
+
+        sections: list[dict[str, str]] = []
+        for file_path in txt_files:
+            try:
+                raw_text = file_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+
+            current_h2 = ""
+            current_title = file_path.stem
+            body_lines: list[str] = []
+
+            for line in raw_text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("# ") and not stripped.startswith("## "):
+                    continue
+                if stripped.startswith("## "):
+                    _flush_kb_section(sections, file_path.name, current_title, body_lines)
+                    body_lines = []
+                    current_h2 = stripped[3:].strip()
+                    current_title = current_h2
+                elif stripped.startswith("### "):
+                    _flush_kb_section(sections, file_path.name, current_title, body_lines)
+                    body_lines = []
+                    sub = stripped[4:].strip()
+                    current_title = f"{current_h2} — {sub}" if current_h2 else sub
+                elif stripped == "---":
+                    continue
+                else:
+                    body_lines.append(line)
+            _flush_kb_section(sections, file_path.name, current_title, body_lines)
+
+        _OFFLINE_KB_CACHE["signature"] = signature
+        _OFFLINE_KB_CACHE["sections"] = sections
+        return list(sections)
+
+
+_AVAILABILITY_CLAUSE_RE = re.compile(
+    r"(?:היי|שלום)?[,\s]*(?:והאם|האם)?\s*(?:אתם\s+)?(?:פנויים|זמינים)\s*"
+    r"(?:ב-?|ל-?|בתאריך\s*)?(?:\d{2,4}[-/.]\d{1,2}[-/.]\d{2,4})?\s*\??"
+)
+_QUOTE_CLAUSE_RE = re.compile(
+    r"(?:,\s*|\s+|^)(?:אז\s+)?(?:מה\s+המחיר|כמה\s+(?:זה\s+)?עולה|מה\s+הטווח|מה\s+הצעת\s+המחיר|"
+    r"אפשר\s+הצעת\s+מחיר|תוכלו\s+לתת\s+הצעת\s+מחיר)"
+    r"(?:\s+(?:לחתונה|לבר\s*מצווה|לבת\s*מצווה|לאירוע(?:\s+חברה|\s+פרטי)?|"
+    r"להרכב(?:\s+מינימלי|\s+מורחב|\s+מצומצם|\s+של\s+\d+\s+נגנים)?))?"
+    r"(?=\s*(?:$|[?!.,]))\s*\??"
+)
+
+
+def _looks_like_unanswered_kb_question(text: str) -> bool:
+    """Detect whether the user asked a non-booking/non-quote question missing from offline KB."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+
+    # Strip date-availability and pure band-quote inquiry clauses so mixed messages evaluate cleanly
+    remainder = _AVAILABILITY_CLAUSE_RE.sub(" ", cleaned)
+    remainder = _QUOTE_CLAUSE_RE.sub(" ", remainder).strip(" ,.-!?")
+    if not remainder:
+        return False
+
+    # If the remaining text still asks a question (or had '?' outside the stripped clauses)
+    if "?" in remainder or (
+        "?" in cleaned
+        and len(remainder) >= 4
+        and any(
+            cue in remainder
+            for cue in ("האם", "איך", "מה", "מתי", "אפשר", "יש", "אתם", "תאורה", "מגנטים", "דיג'יי", "חצוצרה")
+        )
+    ):
+        return True
+
+    question_cues = (
+        "האם ",
+        "איך ",
+        "מה ",
+        "מתי ",
+        "אפשר ",
+        "יש לכם",
+        "אתם עושים",
+        "אתם מביאים",
+        "אתם מנגנים",
+        "תאורה",
+        "מגנטים",
+        "דיג'יי",
+    )
+    return any(cue in remainder for cue in question_cues)
+
+
 def _kb_snippet_answer(text: str) -> list[str]:
-    """Provide grounded snippets from local data/*.txt when user asks tech/repertoire questions."""
-    answers: list[str] = []
-    if any(k in text for k in ("טווח נגנים", "גדלי הרכבים", "כמה נגנים", "אפשרויות הרכב")):
-        answers.append(
-            "🎻 **טווח נגנים ואפשרויות הרכב:**\n"
-            "• **הרכב בסיסי / מינימלי (5 נגנים):** 4 תפקידי בסיס (קלידים, תופים, גיטרה וזמר) "
-            "+ כלי סולו אחד לבחירה (קלרינט, כינור או סקסופון) — מתאים גם לתקציב מצומצם יותר.\n"
-            "• **הרכב מורחב ומומלץ (6 נגנים):** 4 תפקידי הבסיס + 2 כלי סולו "
-            "(בהמלצתנו: שילוב של קלרינט וכינור יחד).\n"
-            "• **תוספות והתאמות:** ניתן לצרף גם כלי אתני מסורתי (**קמנצ'ה** או **קאנון**), "
-            "או להזמין **הרכב אינטימי של 3 נגנים** לקבלת פנים, כיסא כלה וחופה בלבד (לצד DJ בשאר הערב)."
-        )
-    if any(k in text for k in ("הגברה", "סאונד", "כסא כלה", "חופה", "חשמל", "במה")):
-        answers.append(
-            "🔊 **הגברה ומפרט טכני:** הלהקה מספקת כיסוי סאונד מלא ל־3 מוקדי האירוע "
-            "(עמדת כסא כלה, טקס החופה והבמה המרכזית), כולל טכנאי סאונד ייעודי שמביא את כל הציוד, מקים ומפעיל אותו."
-        )
-    if any(k in text for k in ("רפרטואר", "שיר", "עיבוד", "כניסת כלה", "סגנון")):
-        answers.append(
-            "🎵 **רפרטואר ושירים מיוחדים:** הלהקה מנגנת סגנונות יהודי/חסידי, ישראלי, מזרחי שורשי, כלייזמר וג'אז, "
-            "ויכולה ללמוד עד **2 שירים חדשים** במיוחד עבור הזוג (כגון כניסת כלה לחופה) בהודעה של לפחות 30 יום מראש."
-        )
-    return answers
+    """Retrieve grounded sections directly from data/*.txt for offline fallback responses."""
+    sections = _load_kb_sections()
+    if not sections:
+        return []
+
+    query_lower = (text or "").lower()
+    query_tokens = _tokenize_hebrew(text)
+    hint_terms: set[str] = set()
+    for trigger_phrases, target_terms in _TOPIC_HINTS:
+        if any(
+            re.search(rf"(?<!\w)[הוובלמכש]{{0,2}}{re.escape(phrase)}(?!\w)", query_lower)
+            for phrase in trigger_phrases
+        ):
+            hint_terms.update(target_terms)
+
+    scored: list[tuple[int, dict[str, str]]] = []
+    for sec in sections:
+        title_lower = sec["title"].lower()
+        body_lower = sec["body"].lower()
+        title_tokens = _tokenize_hebrew(sec["title"])
+        body_tokens = _tokenize_hebrew(sec["body"])
+
+        score = 0
+        score += 3 * len(query_tokens & title_tokens)
+        score += 1 * len(query_tokens & body_tokens)
+
+        for term in hint_terms:
+            if term in title_lower:
+                score += 4
+            elif term in body_lower:
+                score += 2
+
+        if score > 0:
+            scored.append((score, sec))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    # Require a strong relevance score (>= 5) to avoid misleading partial matches
+    relevant = [sec for score, sec in scored if score >= 5][:2]
+    if not relevant:
+        return []
+
+    return [f"📌 **{sec['title']}** *(מתוך {sec['file']})*\n{sec['body']}" for sec in relevant]
 
 
 def _preview_agent_reply(
@@ -935,10 +1327,13 @@ def _preview_agent_reply(
             )
             if kb_notes:
                 msg += "\n\n" + "\n".join(kb_notes)
+            elif _looks_like_unanswered_kb_question(user_message):
+                msg += "\n\n" + _OFFLINE_KB_FALLBACK_NOTICE
             return msg
 
-    # 2. Grounded KB snippets
-    replies.extend(_kb_snippet_answer(user_message))
+    # 2. Grounded KB snippets from data/*.txt
+    kb_answers = _kb_snippet_answer(user_message)
+    replies.extend(kb_answers)
 
     # 3. Date confirmed available but missing some mandatory details
     if state["event_date"] and state["is_valid"]:
@@ -1009,11 +1404,12 @@ def _preview_agent_reply(
         state["last_quote"] = quote
         state["lead_saved"] = False  # Allow re-saving if parameters updated mid-chat
         pr = quote["customer_price_range"]
-        lineup_desc = (
-            "הרכב מינימלי של 5 נגנים (זמר, תופים, קלידים, גיטרה + כלי סולו לבחירה: קלרינט/כינור/סקסופון)"
-            if band_size == 5
-            else f"הרכב של {band_size} נגנים"
-        )
+        if band_size == 3:
+            lineup_desc = "הרכב מצומצם של 3 נגנים (גיטריסט ששר, קלרינט או סקסופון, ומתופף דג'מבה לקבלת פנים וחופה)"
+        elif band_size == 5:
+            lineup_desc = "הרכב מינימלי של 5 נגנים (זמר, תופים, קלידים, גיטרה + כלי סולו לבחירה: קלרינט/כינור/סקסופון)"
+        else:
+            lineup_desc = f"הרכב של {band_size} נגנים"
         replies.append(
             f"📋 **סיכום פרטים וטווח מחיר משוער:**\n"
             f"- **תאריך:** {state['event_date']} | **מיקום:** {state['location']} | **אורחים:** ~{state['guests_count']}\n"
@@ -1021,7 +1417,12 @@ def _preview_agent_reply(
             f"- **טווח מחיר משוער ללקוח:** ₪{pr['min_price']:,.0f} – ₪{pr['max_price']:,.0f} *(הערכה ראשונית בלבד, לא מחיר סופי)*\n\n"
             "האם תרצו שאעביר את הפנייה למנהל הלהקה לחזרה ואישור סופי?"
         )
+        if not kb_answers and _looks_like_unanswered_kb_question(user_message):
+            replies.append(_OFFLINE_KB_FALLBACK_NOTICE)
         return "\n\n".join(replies)
+
+    if not kb_answers and _looks_like_unanswered_kb_question(user_message):
+        replies.append(_OFFLINE_KB_FALLBACK_NOTICE)
 
     # 6. Ask cleanly for missing mandatory parameters
     missing = []

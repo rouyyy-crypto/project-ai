@@ -598,6 +598,199 @@ def upsert_active_conversation_stub(session_id: str, state: dict[str, Any]) -> N
     )
 
 
+def _connect_readonly(resolved: Path) -> sqlite3.Connection:
+    """Open an existing SQLite database in strict read-only URI mode."""
+    return sqlite3.connect(f"{resolved.resolve().as_uri()}?mode=ro", uri=True)
+
+
+def _escape_like(term: str) -> str:
+    """Escape SQLite LIKE wildcard characters so user terms match literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _build_musicians_where(
+    *,
+    instrument: str | None = None,
+    name: str | None = None,
+    status: str | None = None,
+    query: str | None = None,
+    include_sound_crew: bool = False,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if not include_sound_crew:
+        clauses.append("instrument != ?")
+        params.append("סאונדמן")
+    if instrument and instrument.strip():
+        clauses.append("instrument LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(instrument.strip())}%")
+    if name and name.strip():
+        clauses.append("name LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(name.strip())}%")
+    if status and status.strip():
+        clauses.append("status LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(status.strip())}%")
+    if query and query.strip():
+        q = f"%{_escape_like(query.strip())}%"
+        clauses.append("(name LIKE ? ESCAPE '\\' OR instrument LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\')")
+        params.extend([q, q, q])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
+
+
+def count_musicians(
+    *,
+    instrument: str | None = None,
+    name: str | None = None,
+    status: str | None = None,
+    query: str | None = None,
+    include_sound_crew: bool = False,
+    db_path: str | Path | None = None,
+) -> int:
+    """Return total count of musicians matching the given filters (read-only)."""
+    resolved = get_db_path(db_path)
+    if not resolved.exists():
+        return 0
+    where_sql, params = _build_musicians_where(
+        instrument=instrument,
+        name=name,
+        status=status,
+        query=query,
+        include_sound_crew=include_sound_crew,
+    )
+    conn = _connect_readonly(resolved)
+    try:
+        row = conn.execute(f"SELECT COUNT(*) FROM musicians {where_sql}", tuple(params)).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def get_musicians(
+    *,
+    instrument: str | None = None,
+    name: str | None = None,
+    status: str | None = None,
+    query: str | None = None,
+    include_sound_crew: bool = False,
+    limit: int = 50,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only lookup of band musicians and rates (excludes private PII and sound-crew pay)."""
+    resolved = get_db_path(db_path)
+    if not resolved.exists():
+        return []
+
+    safe_limit = max(1, min(int(limit), 100))
+    where_sql, params = _build_musicians_where(
+        instrument=instrument,
+        name=name,
+        status=status,
+        query=query,
+        include_sound_crew=include_sound_crew,
+    )
+    sql = (
+        f"SELECT name, instrument, rate, status, notes "
+        f"FROM musicians {where_sql} ORDER BY id_musician ASC LIMIT ?"
+    )
+    params.append(safe_limit)
+
+    conn = _connect_readonly(resolved)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        return [
+            {
+                "name": r["name"],
+                "instrument": r["instrument"],
+                "rate": float(r["rate"]),
+                "status": r["status"] or "",
+                "notes": r["notes"] or "",
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
+def _build_venues_where(
+    *,
+    query: str | None = None,
+    distance_category: int | None = None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if query and query.strip():
+        q = f"%{_escape_like(query.strip())}%"
+        clauses.append("(venue_name LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\')")
+        params.extend([q, q, q])
+    if distance_category is not None:
+        clauses.append("distance_category = ?")
+        params.append(int(distance_category))
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    return where_sql, params
+
+
+def count_venues(
+    *,
+    query: str | None = None,
+    distance_category: int | None = None,
+    db_path: str | Path | None = None,
+) -> int:
+    """Return total count of venues matching the given filters (read-only)."""
+    resolved = get_db_path(db_path)
+    if not resolved.exists():
+        return 0
+    where_sql, params = _build_venues_where(query=query, distance_category=distance_category)
+    conn = _connect_readonly(resolved)
+    try:
+        row = conn.execute(f"SELECT COUNT(*) FROM venues {where_sql}", tuple(params)).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        conn.close()
+
+
+def get_venues(
+    *,
+    query: str | None = None,
+    distance_category: int | None = None,
+    limit: int = 50,
+    db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only lookup of recognized venues, addresses, and travel distance categories."""
+    resolved = get_db_path(db_path)
+    if not resolved.exists():
+        return []
+
+    safe_limit = max(1, min(int(limit), 100))
+    where_sql, params = _build_venues_where(query=query, distance_category=distance_category)
+    sql = (
+        f"SELECT venue_name, address, distance_category, notes "
+        f"FROM venues {where_sql} ORDER BY id_venue ASC LIMIT ?"
+    )
+    params.append(safe_limit)
+
+    conn = _connect_readonly(resolved)
+    conn.row_factory = sqlite3.Row
+    try:
+        rows = conn.execute(sql, tuple(params)).fetchall()
+        return [
+            {
+                "venue_name": r["venue_name"],
+                "address": r["address"],
+                "distance_category": int(r["distance_category"]),
+                "notes": r["notes"] or "",
+            }
+            for r in rows
+        ]
+    finally:
+        conn.close()
+
+
 if __name__ == "__main__":
     init_db()
     print("כל 4 הטבלאות (נגנים, אולמות, יומן תפוס ולידים) אותחלו בהצלחה!")

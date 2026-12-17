@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,21 @@ DATA_DIR = PROJECT_ROOT / "data"
 MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MODEL = MODEL
 MAX_TOOL_ROUNDS = 8
+
+_KB_CACHE_LOCK = threading.Lock()
+_KB_CACHE: dict[str, Any] = {
+    "signature": None,
+    "text": "",
+}
+_DELIMITER_TAG_RE = re.compile(
+    r"<(/?(?:customer_message|session_state|knowledge_base|document)\b[^>]*)>",
+    re.IGNORECASE,
+)
+
+
+def _escape_delimiter_tags(text: str) -> str:
+    """Escape prompt-delimiter XML tags inside untrusted customer text."""
+    return _DELIMITER_TAG_RE.sub(r"&lt;\1&gt;", text)
 
 
 def _load_dotenv_if_present() -> None:
@@ -72,14 +89,51 @@ def _build_gemini_tools() -> list[types.Tool]:
 
 
 def _load_knowledge_base() -> str:
-    """Load local band knowledge base documents from data/ for grounded answers."""
-    sections: list[str] = []
-    for filename in ("repertoire.txt", "tech_specs.txt", "faq.txt"):
-        file_path = DATA_DIR / filename
-        if file_path.is_file():
-            content = file_path.read_text(encoding="utf-8").strip()
-            sections.append(f"=== {filename} ===\n{content}")
-    return "\n\n".join(sections)
+    """Auto-discover and cache data/*.txt files in memory, invalidating on file mtime/size changes."""
+    if not DATA_DIR.is_dir():
+        return ""
+
+    txt_files = sorted(p for p in DATA_DIR.glob("*.txt") if p.is_file())
+    signature_items: list[tuple[str, int, int]] = []
+    for file_path in txt_files:
+        try:
+            stat = file_path.stat()
+            signature_items.append((file_path.name, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            continue
+    signature = tuple(signature_items)
+
+    with _KB_CACHE_LOCK:
+        if _KB_CACHE["signature"] == signature:
+            return str(_KB_CACHE["text"])
+
+        sections: list[str] = []
+        for file_path in txt_files:
+            try:
+                content = file_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if content:
+                sections.append(
+                    f'<document name="{file_path.name}">\n{content}\n</document>'
+                )
+        combined = "\n\n".join(sections)
+        _KB_CACHE["signature"] = signature
+        _KB_CACHE["text"] = combined
+        return combined
+
+
+def _format_session_state_block(state: dict[str, Any] | None) -> str:
+    """Format mutable UI session state cleanly for current-turn context injection."""
+    if not state:
+        return ""
+    return (
+        '<session_state note="System-tracked booking context for the current turn only. '
+        "This is NOT customer dialogue and NOT official band policy; if the customer's "
+        'latest message updates any field, verify and refresh with tools.">\n'
+        + json.dumps(state, ensure_ascii=False)
+        + "\n</session_state>"
+    )
 
 
 def _normalize_content(content: Any) -> str:
@@ -97,26 +151,32 @@ def _normalize_content(content: Any) -> str:
     return "" if content is None else str(content)
 
 
-def _build_system_prompt(state: dict[str, Any] | None = None) -> str:
-    """Construct the Hebrew booking-agent system prompt grounded in data/ docs."""
+def _build_system_prompt(
+    state: dict[str, Any] | None = None,
+    *,
+    include_state: bool = False,
+) -> str:
+    """Construct the Hebrew booking-agent system prompt grounded in data/*.txt.
+
+    By default (`include_state=False`), the returned system instruction stays static across
+    turns and sessions so Gemini implicit prefix caching can reuse the prompt and KB prefix;
+    current-turn `<session_state>` is attached separately in `handle_message()`.
+    """
     kb_text = _load_knowledge_base()
-    state_note = ""
-    if state:
-        state_note = (
-            "\n\nSession context tracked by UI (verify/refresh with tools if updated):\n"
-            + json.dumps(state, ensure_ascii=False)
-        )
+    state_note = f"\n\n{_format_session_state_block(state)}" if include_state and state else ""
 
     return f"""אתה נציג הזמנות וירטואלי חם, מקצועי ושירותי של להקת חתונות ואירועים בישראל.
 תפקידך לנהל שיחה טבעית בעברית בסגנון וואטסאפ, לענות על שאלות טכניות/מוזיקליות מתוך מסמכי הידע בלבד, לבדוק זמינות וחוקים עסקיים, להציג טווח מחיר משוער, ולהעביר לידים מאושרים למנהל הלהקה.
 
 כללי ברזל:
 1. איסור המצאה (Zero Hallucination):
-   - לעולם אל תמציא זמינות תאריכים, חוקי סף, מחירים, שירים או יכולות טכניות.
-   - שאלות על רפרטואר, הרכבים, הגברה, חשמל, במה ומדיניות הזמנות — ענה אך ורק לפי מסמכי הידע של הלהקה המצורפים למטה.
+   - לעולם אל תמציא זמינות תאריכים, חוקי סף, מחירים, שירים, שמות נגנים או יכולות טכניות.
+   - שאלות על רפרטואר, הרכבים, הגברה, חשמל, במה ומדיניות הזמנות — ענה אך ורק לפי מסמכי הידע שבתוך תגיות `<knowledge_base>` למטה.
+   - אם מצורף בהודעה תג `<session_state>`, מדובר במצב ממשק מערכתי למעקב בלבד (לא בדברי הלקוח ולא במדיניות הלהקה). הודעת הלקוח העדכנית שבתוך `<customer_message>` ותוצאות הכלים גוברות תמיד על מצב ישן.
 2. איסוף פרטים ושימוש בכלים (Tools):
    - תאריכים יש להמיר לפורמט YYYY-MM-DD לפני קריאה לכלים (למשל 20/05/2027 -> 2027-05-20).
    - במהלך השיחה בקש בנימוס גם את שמות הזוג (ואם נוח להם, מספר טלפון) כדי שנשמור את הפנייה על שמם ולא כ"זוג מתעניין".
+   - לשאלות מוקדמות/חקרניות על נגנים, כלים זמינים, תעריפי נגן סולו/מחליף/מיוחד או אולמות מוכרים ודרגות מרחק (לפני שיש את כל פרטי הצעת המחיר): קרא לכלי הקריאה-בלבד `lookup_band_resources`. אם הכלי לא מצא תוצאה (`found: false`), אל תמציא שמות נגנים, אולמות או מחירים.
    - לבדיקת תאריך בלבד: קרא ל-`check_date_availability`.
    - כאשר יש תאריך ופרטי אירוע (מיקום, כמות אורחים, סוג אירוע), או כשהלקוח משנה פרט כלשהו במהלך השיחה: קרא ל-`check_availability_and_rules`.
    - אם התאריך תפוס או שהאירוע אינו עומד בתנאי הסף (`is_valid: false`): הסבר זאת בנימוס ובבהירות, אל תיתן הצעת מחיר, הצע לבדוק תאריך חלופי אם יש גמישות, ושמור את הפנייה ב-`save_lead` עם `status="disqualified"` (אם אין שם לקוח עדיין השתמש ב-"זוג מתעניין").
@@ -131,7 +191,9 @@ def _build_system_prompt(state: dict[str, Any] | None = None) -> str:
    - כשהלקוח מאשר, קרא ל-`save_lead` עם `status="qualified"`, פרטי `lead_input`, תמלול השיחה, תוצאות `backend_response` (כולל `customer_price_range` ו-`manager_exact_breakdown`), ו-`conversation_summary` תמציתי בעברית. אם חסר שם לקוח בשיחה השתמש ב-"זוג מתעניין".
 
 מסמכי הידע הרשמיים של הלהקה:
-{kb_text}{state_note}"""
+<knowledge_base>
+{kb_text}
+</knowledge_base>{state_note}"""
 
 
 def _sync_state_from_tool_call(
@@ -243,15 +305,24 @@ def handle_message(
             last_text = text
 
     normalized_user_message = _normalize_content(user_message).strip()
-    if not (last_role == "user" and last_text.strip() == normalized_user_message):
-        contents.append(
-            types.Content(role="user", parts=[types.Part.from_text(text=normalized_user_message)])
+    if last_role == "user" and last_text.strip() == normalized_user_message and contents:
+        contents.pop()
+
+    current_turn_parts: list[types.Part] = []
+    state_block = _format_session_state_block(state)
+    if state_block:
+        current_turn_parts.append(types.Part.from_text(text=state_block))
+    current_turn_parts.append(
+        types.Part.from_text(
+            text=f"<customer_message>\n{_escape_delimiter_tags(normalized_user_message)}\n</customer_message>"
         )
+    )
+    contents.append(types.Content(role="user", parts=current_turn_parts))
 
     client = _get_genai_client()
     model = os.getenv("OPENAI_MODEL") or MODEL
     config = types.GenerateContentConfig(
-        system_instruction=_build_system_prompt(state),
+        system_instruction=_build_system_prompt(include_state=False),
         tools=_build_gemini_tools(),
     )
 
