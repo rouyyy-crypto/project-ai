@@ -14,7 +14,14 @@ from datetime import datetime
 from typing import Any, Callable
 
 from logic import pricing_calc
-from logic.database import STATUS_ALIASES, save_lead
+from logic.database import (
+    STATUS_ALIASES,
+    count_musicians,
+    count_venues,
+    get_musicians,
+    get_venues,
+    save_lead,
+)
 from logic.rules_engine import check_availability_and_rules, check_date_availability
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -42,34 +49,138 @@ def _fallback_calculate_quote(
     band_size: int,
     sound_required: bool,
 ) -> dict[str, Any]:
-    """Deterministic quote fallback matching app.py::_mock_calculate_quote until pricing_calc is implemented."""
-    base_musicians_cost = band_size * 1200
-    management_fee = 2300
+    """Deterministic quote fallback aligned with rules_config.json until pricing_calc is implemented."""
+    config = pricing_calc.load_pricing_config()
+    base_rate = float(config.get("base_rate_per_musician", 1200.0))
+    management_fee = float(config.get("management_fee", 2100.0))
+    sound_total_fee = float(config.get("sound_total_fee", 3000.0))
+    travel_tiers = config.get("travel_tiers", {})
+    seasonal_cfg = config.get("seasonal_adjustments", {})
+
+    base_musicians_cost = float(band_size) * base_rate
     normalized_loc = (location or "").strip().lower()
-    travel_surcharge = 0 if any(k in normalized_loc for k in ("ירושלים", "jerusalem")) else 800
-    sound_equipment_cost = 3000 if sound_required else 0
-    seasonal_adjustment = 0
-    total_exact_price = (
-        base_musicians_cost
-        + management_fee
-        + travel_surcharge
-        + sound_equipment_cost
-        + seasonal_adjustment
+    travel_surcharge = (
+        float(travel_tiers.get("tier_1_local", 0.0))
+        if any(k in normalized_loc for k in ("ירושלים", "jerusalem"))
+        else float(travel_tiers.get("tier_2_central", 800.0))
     )
+    sound_equipment_cost = sound_total_fee if sound_required else 0.0
+    subtotal = base_musicians_cost + management_fee + travel_surcharge + sound_equipment_cost
+    multiplier = pricing_calc._get_seasonal_multiplier(date, seasonal_cfg)
+    seasonal_adjustment = round(subtotal * (multiplier - 1.0), 2)
+    total_exact_price = round(subtotal + seasonal_adjustment, 2)
+
+    min_offset = float(config.get("customer_range_min_offset", 700.0))
+    max_offset = float(config.get("customer_range_max_offset", 500.0))
     return {
         "customer_price_range": {
-            "min_price": max(0, total_exact_price - 700),
-            "max_price": total_exact_price + 500,
+            "min_price": round(max(0.0, total_exact_price - min_offset), 2),
+            "max_price": round(total_exact_price + max_offset, 2),
         },
         "manager_exact_breakdown": {
-            "base_musicians_cost": base_musicians_cost,
-            "management_fee": management_fee,
-            "travel_surcharge": travel_surcharge,
-            "sound_equipment_cost": sound_equipment_cost,
+            "base_musicians_cost": round(base_musicians_cost, 2),
+            "management_fee": round(management_fee, 2),
+            "travel_surcharge": round(travel_surcharge, 2),
+            "sound_equipment_cost": round(sound_equipment_cost, 2),
             "seasonal_adjustment": seasonal_adjustment,
             "total_exact_price": total_exact_price,
         },
     }
+
+
+def lookup_band_resources(
+    resource_type: str,
+    query: str | None = None,
+    instrument: str | None = None,
+    status: str | None = None,
+    distance_category: int | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read-only lookup of musicians/instruments/rates or recognized venues/travel tiers."""
+    kind = (resource_type or "").strip().lower()
+    if kind not in {"musicians", "venues"}:
+        raise ValueError("resource_type must be either 'musicians' or 'venues'.")
+
+    config = pricing_calc.load_pricing_config()
+
+    if kind == "musicians":
+        items = get_musicians(
+            instrument=instrument,
+            status=status,
+            query=query,
+            include_sound_crew=False,
+            limit=limit,
+        )
+        total_count = count_musicians(
+            instrument=instrument,
+            status=status,
+            query=query,
+            include_sound_crew=False,
+        )
+        truncated = total_count > len(items)
+        base_rate = float(config.get("base_rate_per_musician", 1200.0))
+        result: dict[str, Any] = {
+            "resource_type": "musicians",
+            "found": bool(items),
+            "count": len(items),
+            "total_count": total_count,
+            "truncated": truncated,
+            "standard_musician_base_rate": base_rate,
+            "items": items,
+        }
+        if not items:
+            result["note"] = (
+                "No matching musicians found in the database. Do not invent musician names or rates."
+            )
+        elif truncated:
+            result["note"] = (
+                f"Showing {len(items)} of {total_count} matching musicians. "
+                "Narrow with instrument/query or raise limit before concluding an item is missing."
+            )
+        return result
+
+    travel_tiers = config.get("travel_tiers", {})
+    tier_map = {
+        1: float(travel_tiers.get("tier_1_local", 0.0)),
+        2: float(travel_tiers.get("tier_2_central", 800.0)),
+        3: float(travel_tiers.get("tier_3_remote", 1600.0)),
+    }
+    venues = get_venues(
+        query=query,
+        distance_category=distance_category,
+        limit=limit,
+    )
+    total_count = count_venues(
+        query=query,
+        distance_category=distance_category,
+    )
+    truncated = total_count > len(venues)
+    enriched_venues = [
+        {
+            **venue,
+            "travel_surcharge": tier_map.get(venue["distance_category"], 0.0),
+        }
+        for venue in venues
+    ]
+    result = {
+        "resource_type": "venues",
+        "found": bool(enriched_venues),
+        "count": len(enriched_venues),
+        "total_count": total_count,
+        "truncated": truncated,
+        "travel_tiers": {str(k): v for k, v in tier_map.items()},
+        "items": enriched_venues,
+    }
+    if not enriched_venues:
+        result["note"] = (
+            "No matching venues found in the database. Do not invent venue recognition or travel surcharges."
+        )
+    elif truncated:
+        result["note"] = (
+            f"Showing {len(enriched_venues)} of {total_count} matching venues. "
+            "Narrow with query/distance_category or raise limit before concluding a venue is missing."
+        )
+    return result
 
 
 def calculate_quote(
@@ -372,6 +483,53 @@ tools: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "lookup_band_resources",
+            "description": (
+                "Read-only lookup of the band's SQLite database for exploratory questions about "
+                "available musicians, instruments, individual musician rates/statuses, or recognized "
+                "venues and their travel surcharge tiers—without needing all parameters required by "
+                "calculate_quote. Never invent results if none are found."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "resource_type": {
+                        "type": "string",
+                        "enum": ["musicians", "venues"],
+                        "description": "Which reference table to query: 'musicians' or 'venues'.",
+                    },
+                    "query": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Optional search text (musician name, instrument, or notes; "
+                            "or venue name/city/notes). Pass null to list entries."
+                        ),
+                    },
+                    "instrument": {
+                        "type": ["string", "null"],
+                        "description": "Optional instrument filter when resource_type is 'musicians' (e.g., 'כינור', 'קלרינט', 'קאנון').",
+                    },
+                    "status": {
+                        "type": ["string", "null"],
+                        "description": "Optional musician status filter ('קבוע', 'מחליף', 'מיוחד').",
+                    },
+                    "distance_category": {
+                        "type": ["integer", "null"],
+                        "description": "Optional distance tier filter (1, 2, or 3) when resource_type is 'venues'.",
+                    },
+                    "limit": {
+                        "type": ["integer", "null"],
+                        "description": "Optional max rows to return (1-100, default 50).",
+                    },
+                },
+                "required": ["resource_type"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 name2func: dict[str, Callable[..., Any]] = {
@@ -379,12 +537,37 @@ name2func: dict[str, Callable[..., Any]] = {
     "check_availability_and_rules": check_availability_and_rules,
     "calculate_quote": calculate_quote,
     "save_lead": save_lead,
+    "lookup_band_resources": lookup_band_resources,
 }
 
 
 def _validate_and_prepare_args(func_name: str, args: dict[str, Any]) -> dict[str, Any]:
     """Validate business/user-fixable constraints before invoking backend functions."""
     prepared = dict(args)
+
+    if func_name == "lookup_band_resources":
+        resource_type = str(prepared.get("resource_type") or "").strip().lower()
+        if resource_type not in {"musicians", "venues"}:
+            raise ValueError("resource_type must be 'musicians' or 'venues'.")
+        prepared["resource_type"] = resource_type
+
+        dist = prepared.get("distance_category")
+        if dist is not None:
+            if isinstance(dist, bool) or not isinstance(dist, int) or dist not in {1, 2, 3}:
+                raise ValueError("distance_category must be 1, 2, or 3.")
+
+        limit = prepared.get("limit")
+        if limit is None:
+            prepared["limit"] = 50
+        else:
+            if isinstance(limit, bool) or not isinstance(limit, int) or not (1 <= limit <= 100):
+                raise ValueError("limit must be an integer between 1 and 100.")
+
+        for opt_str in ("query", "instrument", "status"):
+            val = prepared.get(opt_str)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"{opt_str} must be a string or null.")
+        return prepared
 
     if func_name in {"check_date_availability", "check_availability_and_rules", "calculate_quote"}:
         if "date" not in prepared:
@@ -440,7 +623,11 @@ def _extract_tool_call_fields(tool_call: Any) -> tuple[str, str, str]:
     )
 
 
-def execute_tool_calls(tool_calls: list[Any]) -> list[dict[str, str]]:
+def execute_tool_calls(
+    tool_calls: list[Any],
+    *,
+    session_id: str | None = None,
+) -> list[dict[str, str]]:
     """Execute OpenAI tool calls safely and return properly formatted tool-role messages."""
     tool_messages: list[dict[str, str]] = []
 
@@ -481,6 +668,8 @@ def execute_tool_calls(tool_calls: list[Any]) -> list[dict[str, str]]:
 
         try:
             prepared_args = _validate_and_prepare_args(func_name, parsed_args)
+            if func_name == "save_lead" and session_id and not prepared_args.get("session_id"):
+                prepared_args["session_id"] = session_id
             result = name2func[func_name](**prepared_args)
             content = json.dumps(result, ensure_ascii=False)
         except (ValueError, TypeError, KeyError, sqlite3.Error, OSError) as exc:

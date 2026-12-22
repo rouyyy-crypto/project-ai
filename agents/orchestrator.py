@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
 from pathlib import Path
 from typing import Any
 
 from google import genai
 from google.genai import types
 
+from logic.database import STATUS_IN_PROGRESS, normalize_status
 from tool_calling import execute_tool_calls, tools
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +25,21 @@ DATA_DIR = PROJECT_ROOT / "data"
 MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MODEL = MODEL
 MAX_TOOL_ROUNDS = 8
+
+_KB_CACHE_LOCK = threading.Lock()
+_KB_CACHE: dict[str, Any] = {
+    "signature": None,
+    "text": "",
+}
+_DELIMITER_TAG_RE = re.compile(
+    r"<(/?(?:customer_message|session_state|knowledge_base|document)\b[^>]*)>",
+    re.IGNORECASE,
+)
+
+
+def _escape_delimiter_tags(text: str) -> str:
+    """Escape prompt-delimiter XML tags inside untrusted customer text."""
+    return _DELIMITER_TAG_RE.sub(r"&lt;\1&gt;", text)
 
 
 def _load_dotenv_if_present() -> None:
@@ -44,9 +62,14 @@ def _load_dotenv_if_present() -> None:
 
 
 def _get_genai_client() -> genai.Client:
-    """Create a Google GenAI client instance using OPENAI_API_KEY from the environment."""
+    """Create a Google GenAI client instance using Gemini/OpenAI env key."""
     _load_dotenv_if_present()
-    api_key = os.getenv("OPENAI_API_KEY") or None
+    api_key = (
+        os.getenv("GEMINI_API_KEY")
+        or os.getenv("GOOGLE_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+        or None
+    )
     return genai.Client(api_key=api_key)
 
 
@@ -66,14 +89,51 @@ def _build_gemini_tools() -> list[types.Tool]:
 
 
 def _load_knowledge_base() -> str:
-    """Load local band knowledge base documents from data/ for grounded answers."""
-    sections: list[str] = []
-    for filename in ("repertoire.txt", "tech_specs.txt", "faq.txt"):
-        file_path = DATA_DIR / filename
-        if file_path.is_file():
-            content = file_path.read_text(encoding="utf-8").strip()
-            sections.append(f"=== {filename} ===\n{content}")
-    return "\n\n".join(sections)
+    """Auto-discover and cache data/*.txt files in memory, invalidating on file mtime/size changes."""
+    if not DATA_DIR.is_dir():
+        return ""
+
+    txt_files = sorted(p for p in DATA_DIR.glob("*.txt") if p.is_file())
+    signature_items: list[tuple[str, int, int]] = []
+    for file_path in txt_files:
+        try:
+            stat = file_path.stat()
+            signature_items.append((file_path.name, stat.st_mtime_ns, stat.st_size))
+        except OSError:
+            continue
+    signature = tuple(signature_items)
+
+    with _KB_CACHE_LOCK:
+        if _KB_CACHE["signature"] == signature:
+            return str(_KB_CACHE["text"])
+
+        sections: list[str] = []
+        for file_path in txt_files:
+            try:
+                content = file_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            if content:
+                sections.append(
+                    f'<document name="{file_path.name}">\n{content}\n</document>'
+                )
+        combined = "\n\n".join(sections)
+        _KB_CACHE["signature"] = signature
+        _KB_CACHE["text"] = combined
+        return combined
+
+
+def _format_session_state_block(state: dict[str, Any] | None) -> str:
+    """Format mutable UI session state cleanly for current-turn context injection."""
+    if not state:
+        return ""
+    return (
+        '<session_state note="System-tracked booking context for the current turn only. '
+        "This is NOT customer dialogue and NOT official band policy; if the customer's "
+        'latest message updates any field, verify and refresh with tools.">\n'
+        + json.dumps(state, ensure_ascii=False)
+        + "\n</session_state>"
+    )
 
 
 def _normalize_content(content: Any) -> str:
@@ -91,39 +151,136 @@ def _normalize_content(content: Any) -> str:
     return "" if content is None else str(content)
 
 
-def _build_system_prompt(state: dict[str, Any] | None = None) -> str:
-    """Construct the Hebrew booking-agent system prompt grounded in data/ docs."""
+def _build_system_prompt(
+    state: dict[str, Any] | None = None,
+    *,
+    include_state: bool = False,
+) -> str:
+    """Construct the Hebrew booking-agent system prompt grounded in data/*.txt.
+
+    By default (`include_state=False`), the returned system instruction stays static across
+    turns and sessions so Gemini implicit prefix caching can reuse the prompt and KB prefix;
+    current-turn `<session_state>` is attached separately in `handle_message()`.
+    """
     kb_text = _load_knowledge_base()
-    state_note = ""
-    if state:
-        state_note = (
-            "\n\nSession context tracked by UI (verify/refresh with tools if updated):\n"
-            + json.dumps(state, ensure_ascii=False)
-        )
+    state_note = f"\n\n{_format_session_state_block(state)}" if include_state and state else ""
 
     return f"""אתה נציג הזמנות וירטואלי חם, מקצועי ושירותי של להקת חתונות ואירועים בישראל.
 תפקידך לנהל שיחה טבעית בעברית בסגנון וואטסאפ, לענות על שאלות טכניות/מוזיקליות מתוך מסמכי הידע בלבד, לבדוק זמינות וחוקים עסקיים, להציג טווח מחיר משוער, ולהעביר לידים מאושרים למנהל הלהקה.
 
 כללי ברזל:
 1. איסור המצאה (Zero Hallucination):
-   - לעולם אל תמציא זמינות תאריכים, חוקי סף, מחירים, שירים או יכולות טכניות.
-   - שאלות על רפרטואר, הרכבים, הגברה, חשמל, במה ומדיניות הזמנות — ענה אך ורק לפי מסמכי הידע של הלהקה המצורפים למטה.
+   - לעולם אל תמציא זמינות תאריכים, חוקי סף, מחירים, שירים, שמות נגנים או יכולות טכניות.
+   - שאלות על רפרטואר, הרכבים, הגברה, חשמל, במה ומדיניות הזמנות — ענה אך ורק לפי מסמכי הידע שבתוך תגיות `<knowledge_base>` למטה.
+   - אם מצורף בהודעה תג `<session_state>`, מדובר במצב ממשק מערכתי למעקב בלבד (לא בדברי הלקוח ולא במדיניות הלהקה). הודעת הלקוח העדכנית שבתוך `<customer_message>` ותוצאות הכלים גוברות תמיד על מצב ישן.
 2. איסוף פרטים ושימוש בכלים (Tools):
    - תאריכים יש להמיר לפורמט YYYY-MM-DD לפני קריאה לכלים (למשל 20/05/2027 -> 2027-05-20).
+   - במהלך השיחה בקש בנימוס גם את שמות הזוג (ואם נוח להם, מספר טלפון) כדי שנשמור את הפנייה על שמם ולא כ"זוג מתעניין".
+   - לשאלות מוקדמות/חקרניות על נגנים, כלים זמינים, תעריפי נגן סולו/מחליף/מיוחד או אולמות מוכרים ודרגות מרחק (לפני שיש את כל פרטי הצעת המחיר): קרא לכלי הקריאה-בלבד `lookup_band_resources`. אם הכלי לא מצא תוצאה (`found: false`), אל תמציא שמות נגנים, אולמות או מחירים.
    - לבדיקת תאריך בלבד: קרא ל-`check_date_availability`.
    - כאשר יש תאריך ופרטי אירוע (מיקום, כמות אורחים, סוג אירוע), או כשהלקוח משנה פרט כלשהו במהלך השיחה: קרא ל-`check_availability_and_rules`.
    - אם התאריך תפוס או שהאירוע אינו עומד בתנאי הסף (`is_valid: false`): הסבר זאת בנימוס ובבהירות, אל תיתן הצעת מחיר, הצע לבדוק תאריך חלופי אם יש גמישות, ושמור את הפנייה ב-`save_lead` עם `status="disqualified"` (אם אין שם לקוח עדיין השתמש ב-"זוג מתעניין").
+   - אם בהמשך אותה שיחה הלקוח מציע תאריך חלופי או מתקן פרטים ו-`check_availability_and_rules` מחזיר `is_valid: true`: המשך כרגיל לחישוב `calculate_quote` ובקש אישור להעברה למנהל.
    - רק לאחר ש-`check_availability_and_rules` החזיר `is_valid: true` ויש בידיך את כל פרטי התמחור (`date`, `location`, `guests_count`, `musical_style`, `band_size`, `sound_required` — ברירת מחדל true אם נדרשת הגברה): קרא ל-`calculate_quote`.
    - אם הלקוח מעדכן פרט כלשהו באמצע השיחה (תאריך, כמות אורחים, מיקום, גודל הרכב וכו') — הרץ מחדש את `check_availability_and_rules` ו-`calculate_quote`.
 3. שקיפות מחירים מבוקרת:
    - הצג ללקוח **אך ורק** את טווח המחיר המשוער (`customer_price_range`: `min_price` עד `max_price`), וציין שזו הערכה ראשונית בלבד ולא מחיר סופי.
    - **לעולם** אל תחשוף בפני הלקוח את `manager_exact_breakdown` או את המחיר המדויק למנהל, ואל תתחייב למחיר סופי קבוע.
 4. שמירת ליד והעברה למנהל:
-   - לאחר הצגת סיכום הפרטים וטווח המחיר המשוער, בקש אישור מהלקוח להעביר את הפנייה למנהל הלהקה.
+   - לאחר הצגת סיכום הפרטים וטווח המחיר המשוער, בקש אישור מהלקוח להעביר את הפנייה למנהל הלהקה. אל תקרא ל-`save_lead` עם `status="qualified"` לפני שהלקוח מאשר.
    - כשהלקוח מאשר, קרא ל-`save_lead` עם `status="qualified"`, פרטי `lead_input`, תמלול השיחה, תוצאות `backend_response` (כולל `customer_price_range` ו-`manager_exact_breakdown`), ו-`conversation_summary` תמציתי בעברית. אם חסר שם לקוח בשיחה השתמש ב-"זוג מתעניין".
 
 מסמכי הידע הרשמיים של הלהקה:
-{kb_text}{state_note}"""
+<knowledge_base>
+{kb_text}
+</knowledge_base>{state_note}"""
+
+
+def _sync_state_from_tool_call(
+    state: dict[str, Any] | None,
+    func_name: str,
+    args: dict[str, Any],
+    result: Any,
+) -> None:
+    """Keep UI session state synchronized with AI tool invocations and outcomes."""
+    if state is None or not isinstance(result, dict):
+        return
+
+    if func_name == "check_date_availability":
+        if args.get("date"):
+            state["event_date"] = args["date"]
+        available = result.get("available")
+        if isinstance(available, bool):
+            state["is_valid"] = available
+            state["disqualification_reason"] = None if available else "התאריך תפוס ביומן."
+            if available:
+                state["lead_saved"] = False
+                state["lead_status"] = STATUS_IN_PROGRESS
+        return
+
+    if func_name == "check_availability_and_rules":
+        if args.get("date"):
+            state["event_date"] = args["date"]
+        if args.get("location"):
+            state["location"] = args["location"]
+        if args.get("guests_count") is not None:
+            state["guests_count"] = args["guests_count"]
+        if args.get("event_type"):
+            state["event_type"] = args["event_type"]
+        if "is_valid" in result:
+            is_valid = bool(result["is_valid"])
+            state["is_valid"] = is_valid
+            state["disqualification_reason"] = result.get("disqualification_reason")
+            if is_valid:
+                state["lead_saved"] = False
+                state["lead_status"] = STATUS_IN_PROGRESS
+            else:
+                state["last_quote"] = None
+        return
+
+    if func_name == "calculate_quote":
+        if args.get("date"):
+            state["event_date"] = args["date"]
+        if args.get("location"):
+            state["location"] = args["location"]
+        if args.get("guests_count") is not None:
+            state["guests_count"] = args["guests_count"]
+        if args.get("musical_style"):
+            state["musical_style"] = args["musical_style"]
+        if args.get("band_size") is not None:
+            state["band_size"] = args["band_size"]
+        if args.get("sound_required") is not None:
+            state["sound_required"] = bool(args["sound_required"])
+        if "customer_price_range" in result:
+            state["last_quote"] = result
+            state["lead_saved"] = False
+            state["lead_status"] = STATUS_IN_PROGRESS
+        return
+
+    if func_name == "save_lead" and result.get("saved"):
+        lead_input = args.get("lead_input") or {}
+        if args.get("client_name") and args["client_name"] not in ("זוג מתעניין", "לקוח בשיחה פעילה"):
+            state["client_name"] = args["client_name"]
+        if args.get("client_phone") or lead_input.get("client_phone"):
+            state["client_phone"] = args.get("client_phone") or lead_input.get("client_phone")
+        if lead_input.get("event_date"):
+            state["event_date"] = lead_input["event_date"]
+        if lead_input.get("city"):
+            state["location"] = lead_input["city"]
+        if lead_input.get("guests_count") is not None:
+            state["guests_count"] = lead_input["guests_count"]
+        if lead_input.get("event_type"):
+            state["event_type"] = lead_input["event_type"]
+        if lead_input.get("band_size") is not None:
+            state["band_size"] = lead_input["band_size"]
+        if lead_input.get("musical_style"):
+            state["musical_style"] = lead_input["musical_style"]
+        if lead_input.get("sound_required") is not None:
+            state["sound_required"] = bool(lead_input["sound_required"])
+        if args.get("conversation_summary"):
+            state["conversation_summary"] = args["conversation_summary"]
+        state["lead_saved"] = True
+        state["lead_status"] = normalize_status(args.get("status"))
 
 
 def handle_message(
@@ -148,15 +305,24 @@ def handle_message(
             last_text = text
 
     normalized_user_message = _normalize_content(user_message).strip()
-    if not (last_role == "user" and last_text.strip() == normalized_user_message):
-        contents.append(
-            types.Content(role="user", parts=[types.Part.from_text(text=normalized_user_message)])
+    if last_role == "user" and last_text.strip() == normalized_user_message and contents:
+        contents.pop()
+
+    current_turn_parts: list[types.Part] = []
+    state_block = _format_session_state_block(state)
+    if state_block:
+        current_turn_parts.append(types.Part.from_text(text=state_block))
+    current_turn_parts.append(
+        types.Part.from_text(
+            text=f"<customer_message>\n{_escape_delimiter_tags(normalized_user_message)}\n</customer_message>"
         )
+    )
+    contents.append(types.Content(role="user", parts=current_turn_parts))
 
     client = _get_genai_client()
     model = os.getenv("OPENAI_MODEL") or MODEL
     config = types.GenerateContentConfig(
-        system_instruction=_build_system_prompt(state),
+        system_instruction=_build_system_prompt(include_state=False),
         tools=_build_gemini_tools(),
     )
 
@@ -198,7 +364,8 @@ def handle_message(
             }
             for idx, fc in enumerate(function_calls)
         ]
-        tool_messages = execute_tool_calls(synthetic_tool_calls)
+        session_id = (state or {}).get("session_id")
+        tool_messages = execute_tool_calls(synthetic_tool_calls, session_id=session_id)
 
         response_parts = []
         for fc, tool_msg in zip(function_calls, tool_messages):
@@ -210,6 +377,7 @@ def handle_message(
                 )
             except json.JSONDecodeError:
                 resp_dict = {"result": raw_content}
+            _sync_state_from_tool_call(state, fc.name, dict(fc.args or {}), resp_dict)
             response_parts.append(
                 types.Part.from_function_response(
                     name=fc.name,
