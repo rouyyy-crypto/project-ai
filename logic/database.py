@@ -67,7 +67,7 @@ def normalize_status(status: str | None) -> str:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(timezone.UTC).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _ensure_lead_columns(cursor: sqlite3.Cursor) -> None:
