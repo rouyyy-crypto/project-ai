@@ -154,12 +154,12 @@ def _lookup_travel_surcharge(
     lowered = cleaned.lower()
 
     if resolved_db.exists():
+        conn: sqlite3.Connection | None = None
         try:
             conn = sqlite3.connect(resolved_db)
             cursor = conn.cursor()
             cursor.execute("SELECT venue_name, address, distance_category FROM venues")
             venues = cursor.fetchall()
-            conn.close()
 
             # 1. Exact match on venue_name or address
             for venue_name, address, category in venues:
@@ -180,6 +180,9 @@ def _lookup_travel_surcharge(
                         return tier_map.get(int(category), 0.0), True, None
         except sqlite3.Error:
             pass
+        finally:
+            if conn is not None:
+                conn.close()
 
     if any(home in lowered for home in _HOME_BASE_LOCATIONS):
         return tier_map[1], True, None
@@ -227,7 +230,8 @@ def calculate_quote(
         raise ValueError("musical_style must be a non-empty string.")
     if isinstance(band_size, bool) or not isinstance(band_size, int) or band_size <= 0:
         raise ValueError("band_size must be a positive integer.")
-    if not isinstance(sound_required, bool):
+    sound_value: Any = sound_required
+    if not isinstance(sound_value, bool):
         raise ValueError("sound_required must be a boolean.")
 
     config = _load_pricing_config()
