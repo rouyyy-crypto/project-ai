@@ -791,6 +791,18 @@ def get_venues(
         conn.close()
 
 
+def delete_lead(lead_id: int, db_path: str | Path | None = None) -> bool:
+    """Delete a lead record by id_lead."""
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM leads WHERE id_lead = ?", (int(lead_id),))
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
 def _rules_config_path() -> Path:
     """Resolve logic/rules_config.json path."""
     return Path(__file__).resolve().parent / "rules_config.json"

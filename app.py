@@ -28,6 +28,7 @@ from logic.database import (
     add_musician,
     add_venue,
     delete_booked_date,
+    delete_lead,
     delete_musician,
     delete_venue,
     get_lead_by_id,
@@ -1751,6 +1752,22 @@ def on_change_lead_status(
     return refresh_dashboard(status_filter, selected_lead_id=lead_id)
 
 
+def on_delete_lead(
+    lead_id: int | None,
+    status_filter: str,
+):
+    """Delete the selected lead from the database and refresh the dashboard."""
+    if not lead_id:
+        gr.Warning("אנא בחרו ליד למחיקה.")
+        return refresh_dashboard(status_filter, selected_lead_id=None)
+    ok = delete_lead(int(lead_id))
+    if ok:
+        gr.Info(f"ליד #{int(lead_id)} נמחק בהצלחה.")
+    else:
+        gr.Warning("לא נמצא ליד עם מזהה זה.")
+    return refresh_dashboard(status_filter, selected_lead_id=None)
+
+
 def _musicians_rows() -> list[list[Any]]:
     return [
         [m["id_musician"], m["name"], m["instrument"], m["rate"], m.get("status") or "", m.get("phone") or "", m.get("address") or ""]
@@ -2100,6 +2117,7 @@ def create_app() -> gr.Blocks:
                         btn_cancel_deal = gr.Button("סמן כמבוטלת ❌", variant="stop")
                         btn_ready_deal = gr.Button("החזר למוכנה ⏳", variant="secondary")
                         btn_in_progress_deal = gr.Button("העבר לבתהליך 🔄", variant="secondary")
+                        btn_delete_deal = gr.Button("מחק ליד 🗑️", variant="stop")
 
             with gr.Accordion("⚙️ ניהול מאגר נתונים ומחירון (DB + rules_config.json)", open=False):
                 with gr.Tabs():
@@ -2231,6 +2249,12 @@ def create_app() -> gr.Blocks:
                 inputs=[lead_selector, status_filter],
                 outputs=dashboard_outputs,
             )
+
+        btn_delete_deal.click(
+            fn=on_delete_lead,
+            inputs=[lead_selector, status_filter],
+            outputs=dashboard_outputs,
+        )
 
         btn_add_musician.click(
             fn=on_add_musician,
