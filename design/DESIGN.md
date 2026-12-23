@@ -65,7 +65,6 @@ All new files and refactoring must strictly adhere to this directory layout:
 ```text
 project-ai/
 ├── app.py                  # Entry point: Gradio multi-route UI (/ Customer Chat + /manager CRM Dashboard)
-├── tool_calling.py         # Tool schemas, argument validation, and execution dispatch
 ├── .env                    # API keys (Excluded from Git via .gitignore)
 ├── pyproject.toml          # Project metadata and Python dependencies (uv)
 ├── uv.lock                 # Locked dependency graph
@@ -77,7 +76,8 @@ project-ai/
 │   └── scenarios.md        # Concrete E2E verification scenarios
 │
 ├── agents/                 # Module 1: AI & Full-Context Grounding
-│   └── orchestrator.py     # Conversation management, static cached System Prompt, and Tool Calling loop
+│   ├── orchestrator.py     # Conversation management, static cached System Prompt, and Tool Calling loop
+│   └── tool_calling.py     # Tool schemas, argument validation, and execution dispatch
 │
 ├── logic/                  # Module 2: Deterministic Code & Data
 │   ├── database.py         # Relational SQLite operations (calendar, read-only lookups, lead persistence)
@@ -86,7 +86,8 @@ project-ai/
 │   ├── rules_config.json   # Authoritative disqualification thresholds and pricing parameters
 │   └── seed_data.py        # Idempotent reference data & test-calendar seeder
 │
-└── data/                   # Domain Knowledge Base (Full-Context Grounding)
+└── data/                   # Domain Knowledge Base (Full-Context Grounding) & local SQLite DB
+    ├── band_data.db        # Local SQLite database (Excluded from Git via .gitignore)
     ├── repertoire.txt      # Song lists and supported musical genres
     ├── tech_specs.txt      # Sound, lighting, stage, and power specifications
     └── faq.txt             # Common couple FAQs and operational policies

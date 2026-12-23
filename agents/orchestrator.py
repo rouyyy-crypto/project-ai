@@ -18,7 +18,7 @@ from google import genai
 from google.genai import types
 
 from logic.database import STATUS_IN_PROGRESS, normalize_status
-from tool_calling import execute_tool_calls, tools
+from agents.tool_calling import execute_tool_calls, tools
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"

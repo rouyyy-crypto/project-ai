@@ -52,10 +52,10 @@ def get_db_path(custom_path: str | Path | None = None) -> Path:
     """Resolve SQLite database path relative to project root."""
     if custom_path:
         return Path(custom_path)
-    root_db = Path(__file__).resolve().parent.parent / "band_data.db"
-    if root_db.exists():
-        return root_db
-    return Path("band_data.db")
+    data_db = Path(__file__).resolve().parent.parent / "data" / "band_data.db"
+    if data_db.exists():
+        return data_db
+    return data_db
 
 
 def normalize_status(status: str | None) -> str:

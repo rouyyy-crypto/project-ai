@@ -25,12 +25,12 @@ def _get_db_path(custom_path: str | None = None) -> Path:
     """Resolve database path relative to project root or use custom path."""
     if custom_path:
         return Path(custom_path)
-    # Default: band_data.db in project root (parent of logic/)
-    root_db = Path(__file__).resolve().parent.parent / "band_data.db"
-    if root_db.exists():
-        return root_db
-    # Fallback to current working directory
-    return Path("band_data.db")
+    # Default: band_data.db in data/ directory
+    data_db = Path(__file__).resolve().parent.parent / "data" / "band_data.db"
+    if data_db.exists():
+        return data_db
+    # Fallback to data/band_data.db relative path
+    return data_db
 
 
 def _get_config_path() -> Path:

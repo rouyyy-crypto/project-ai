@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path(__file__).resolve().parent.parent / "band_data.db"
+DB_PATH = Path(__file__).resolve().parent.parent / "data" / "band_data.db"
 
 
 def seed_data():
