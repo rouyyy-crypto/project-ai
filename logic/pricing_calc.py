@@ -230,9 +230,8 @@ def calculate_quote(
         raise ValueError("musical_style must be a non-empty string.")
     if isinstance(band_size, bool) or not isinstance(band_size, int) or band_size <= 0:
         raise ValueError("band_size must be a positive integer.")
-    sound_value: Any = sound_required
-    if not isinstance(sound_value, bool):
-        raise ValueError("sound_required must be a boolean.")
+    if not isinstance(sound_required, bool):
+        raise TypeError("sound_required must be a boolean.")
 
     config = _load_pricing_config()
     resolved_db = get_db_path(db_path)
