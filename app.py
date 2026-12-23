@@ -42,6 +42,7 @@ from logic.database import (
     load_pricing_config,
     save_lead,
     save_pricing_config,
+    update_lead_details,
     update_lead_status,
     update_lead_transcript,
     update_musician_rate,
@@ -1768,6 +1769,78 @@ def on_delete_lead(
     return refresh_dashboard(status_filter, selected_lead_id=None)
 
 
+def _load_lead_edit_fields(lead_id: int | None):
+    """Populate the Manager lead edit form from the selected lead record."""
+    if not lead_id:
+        return "", "", "", "", "", None, None, "", True, "", None, None, None, ""
+    lead = get_lead_by_id(int(lead_id))
+    if not lead:
+        return "", "", "", "", "", None, None, "", True, "", None, None, None, ""
+    return (
+        lead.get("client_name") or "",
+        lead.get("client_phone") or "",
+        lead.get("event_date") or "",
+        lead.get("event_type") or "",
+        lead.get("venue_name") or "",
+        lead.get("guests_count"),
+        lead.get("band_size"),
+        lead.get("musical_style") or "",
+        bool(lead.get("sound_required", 1)),
+        lead.get("requested_instruments") or "",
+        lead.get("min_price"),
+        lead.get("max_price"),
+        lead.get("quoted_price"),
+        lead.get("conversation_summary") or "",
+    )
+
+
+def on_save_lead_details(
+    lead_id: int | None,
+    status_filter: str,
+    client_name: str,
+    client_phone: str,
+    event_date: str,
+    event_type: str,
+    venue_name: str,
+    guests_count: float | None,
+    band_size: float | None,
+    musical_style: str,
+    sound_required: bool,
+    requested_instruments: str,
+    min_price: float | None,
+    max_price: float | None,
+    quoted_price: float | None,
+    conversation_summary: str,
+):
+    """Persist manager edits to the selected lead and refresh the dashboard."""
+    if not lead_id:
+        return (*refresh_dashboard(status_filter, selected_lead_id=None), "❌ לא נבחר ליד לעריכה.")
+    try:
+        ok = update_lead_details(
+            int(lead_id),
+            client_name=client_name,
+            client_phone=client_phone,
+            event_date=event_date,
+            event_type=event_type,
+            venue_name=venue_name,
+            guests_count=int(guests_count) if guests_count is not None else None,
+            band_size=int(band_size) if band_size is not None else None,
+            musical_style=musical_style,
+            sound_required=bool(sound_required),
+            requested_instruments=requested_instruments,
+            min_price=float(min_price) if min_price is not None else None,
+            max_price=float(max_price) if max_price is not None else None,
+            quoted_price=float(quoted_price) if quoted_price is not None else None,
+            conversation_summary=conversation_summary,
+        )
+        msg = f"✅ פרטי ליד #{int(lead_id)} נשמרו בהצלחה." if ok else "❌ לא נמצא ליד עם מזהה זה."
+        return (*refresh_dashboard(status_filter, selected_lead_id=int(lead_id)), msg)
+    except ValueError as exc:
+        return (*refresh_dashboard(status_filter, selected_lead_id=int(lead_id)), f"❌ שגיאה בפורמט (תאריך נדרש YYYY-MM-DD): {exc}")
+    except Exception as exc:
+        return (*refresh_dashboard(status_filter, selected_lead_id=int(lead_id)), f"❌ שגיאה בשמירת הליד: {exc}")
+
+
 def _musicians_rows() -> list[list[Any]]:
     return [
         [m["id_musician"], m["name"], m["instrument"], m["rate"], m.get("status") or "", m.get("phone") or "", m.get("address") or ""]
@@ -2119,6 +2192,28 @@ def create_app() -> gr.Blocks:
                         btn_in_progress_deal = gr.Button("העבר לבתהליך 🔄", variant="secondary")
                         btn_delete_deal = gr.Button("מחק ליד 🗑️", variant="stop")
 
+            with gr.Accordion("✏️ עריכת פרטי הליד הנבחר", open=False):
+                with gr.Row():
+                    e_client_name = gr.Textbox(label="שם לקוח / זוג")
+                    e_client_phone = gr.Textbox(label="טלפון")
+                    e_event_date = gr.Textbox(label="תאריך אירוע (YYYY-MM-DD)", placeholder="2027-07-15")
+                    e_event_type = gr.Textbox(label="סוג אירוע")
+                with gr.Row():
+                    e_venue_name = gr.Textbox(label="מיקום / אולם")
+                    e_guests_count = gr.Number(label="כמות אורחים", precision=0)
+                    e_band_size = gr.Number(label="מס' נגנים", precision=0)
+                    e_musical_style = gr.Textbox(label="סגנון מוזיקלי")
+                with gr.Row():
+                    e_requested_instruments = gr.Textbox(label="כלים מבוקשים")
+                    e_sound_required = gr.Checkbox(label="כולל הגברה וסאונד", value=True)
+                    e_min_price = gr.Number(label="טווח מינימום (₪)")
+                    e_max_price = gr.Number(label="טווח מקסימום (₪)")
+                    e_quoted_price = gr.Number(label="מחיר מדויק למנהל (₪)")
+                e_conversation_summary = gr.Textbox(label="סיכום שיחה", lines=2)
+                with gr.Row():
+                    btn_save_lead_edits = gr.Button("💾 שמור שינויים בליד", variant="primary")
+                    edit_lead_msg = gr.Markdown()
+
             with gr.Accordion("⚙️ ניהול מאגר נתונים ומחירון (DB + rules_config.json)", open=False):
                 with gr.Tabs():
                     with gr.Tab("🎻 נגנים"):
@@ -2202,20 +2297,49 @@ def create_app() -> gr.Blocks:
             detail_manager_exact_html,
         ]
 
+        edit_lead_outputs = [
+            e_client_name,
+            e_client_phone,
+            e_event_date,
+            e_event_type,
+            e_venue_name,
+            e_guests_count,
+            e_band_size,
+            e_musical_style,
+            e_sound_required,
+            e_requested_instruments,
+            e_min_price,
+            e_max_price,
+            e_quoted_price,
+            e_conversation_summary,
+        ]
+
         demo.load(
             fn=lambda: refresh_dashboard("הכל"),
             inputs=[],
             outputs=dashboard_outputs,
+        ).then(
+            fn=_load_lead_edit_fields,
+            inputs=[lead_selector],
+            outputs=edit_lead_outputs,
         )
         refresh_btn.click(
             fn=refresh_dashboard,
             inputs=[status_filter, lead_selector],
             outputs=dashboard_outputs,
+        ).then(
+            fn=_load_lead_edit_fields,
+            inputs=[lead_selector],
+            outputs=edit_lead_outputs,
         )
         status_filter.change(
             fn=lambda flt: refresh_dashboard(flt, None),
             inputs=[status_filter],
             outputs=dashboard_outputs,
+        ).then(
+            fn=_load_lead_edit_fields,
+            inputs=[lead_selector],
+            outputs=edit_lead_outputs,
         )
         leads_table.select(
             fn=on_table_select,
@@ -2227,6 +2351,10 @@ def create_app() -> gr.Blocks:
                 detail_customer_quote_html,
                 detail_manager_exact_html,
             ],
+        ).then(
+            fn=_load_lead_edit_fields,
+            inputs=[lead_selector],
+            outputs=edit_lead_outputs,
         )
         lead_selector.change(
             fn=on_dropdown_select,
@@ -2237,6 +2365,15 @@ def create_app() -> gr.Blocks:
                 detail_customer_quote_html,
                 detail_manager_exact_html,
             ],
+        ).then(
+            fn=_load_lead_edit_fields,
+            inputs=[lead_selector],
+            outputs=edit_lead_outputs,
+        )
+        btn_save_lead_edits.click(
+            fn=on_save_lead_details,
+            inputs=[lead_selector, status_filter, *edit_lead_outputs],
+            outputs=[*dashboard_outputs, edit_lead_msg],
         )
         for status_btn, target_status in (
             (btn_close_deal, STATUS_CLOSED),

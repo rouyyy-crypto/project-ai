@@ -67,7 +67,7 @@ def normalize_status(status: str | None) -> str:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.UTC).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _ensure_lead_columns(cursor: sqlite3.Cursor) -> None:
@@ -789,6 +789,78 @@ def get_venues(
         ]
     finally:
         conn.close()
+
+
+def update_lead_details(
+    lead_id: int,
+    *,
+    client_name: str = "",
+    client_phone: str = "",
+    event_date: str = "",
+    event_type: str = "",
+    venue_name: str = "",
+    guests_count: int | None = None,
+    band_size: int | None = None,
+    musical_style: str = "",
+    sound_required: bool = True,
+    requested_instruments: str = "",
+    min_price: float | None = None,
+    max_price: float | None = None,
+    quoted_price: float | None = None,
+    conversation_summary: str = "",
+    db_path: str | Path | None = None,
+) -> bool:
+    """Update editable lead fields from the Manager Dashboard without changing status or transcript."""
+    cleaned_date = (event_date or "").strip()
+    if cleaned_date:
+        datetime.strptime(cleaned_date, "%Y-%m-%d")
+
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        UPDATE leads SET
+            client_name = ?,
+            client_phone = ?,
+            event_date = ?,
+            event_type = ?,
+            venue_name = ?,
+            guests_count = ?,
+            band_size = ?,
+            musical_style = ?,
+            sound_required = ?,
+            requested_instruments = ?,
+            min_price = ?,
+            max_price = ?,
+            quoted_price = ?,
+            conversation_summary = ?,
+            updated_at = ?
+        WHERE id_lead = ?
+        """,
+        (
+            (client_name or "").strip(),
+            (client_phone or "").strip(),
+            cleaned_date,
+            (event_type or "").strip(),
+            (venue_name or "").strip(),
+            int(guests_count) if guests_count is not None else None,
+            int(band_size) if band_size is not None else None,
+            (musical_style or "").strip(),
+            1 if sound_required else 0,
+            (requested_instruments or "").strip(),
+            float(min_price) if min_price is not None else None,
+            float(max_price) if max_price is not None else None,
+            float(quoted_price) if quoted_price is not None else None,
+            (conversation_summary or "").strip(),
+            _utc_now_iso(),
+            int(lead_id),
+        ),
+    )
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
 
 
 def delete_lead(lead_id: int, db_path: str | Path | None = None) -> bool:
