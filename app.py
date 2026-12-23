@@ -24,14 +24,26 @@ from logic.database import (
     STATUS_CLOSED,
     STATUS_IN_PROGRESS,
     STATUS_READY,
+    add_booked_date,
+    add_musician,
+    add_venue,
+    delete_booked_date,
+    delete_musician,
+    delete_venue,
     get_lead_by_id,
     get_lead_statistics,
     get_leads,
     get_venues,
     init_db,
+    list_booked_dates,
+    list_musicians,
+    list_venues,
+    load_pricing_config,
     save_lead,
+    save_pricing_config,
     update_lead_status,
     update_lead_transcript,
+    update_musician_rate,
     upsert_in_progress_lead,
 )
 from logic.rules_engine import check_availability_and_rules
@@ -1733,10 +1745,128 @@ def on_change_lead_status(
     new_status: str,
     status_filter: str,
 ):
-    """Persist manager decision (closed/cancelled/ready) and refresh dashboard."""
+    """Persist manager decision (closed/cancelled/ready/in_progress) and refresh dashboard."""
     if lead_id:
         update_lead_status(int(lead_id), new_status)
     return refresh_dashboard(status_filter, selected_lead_id=lead_id)
+
+
+def _musicians_rows() -> list[list[Any]]:
+    return [
+        [m["id_musician"], m["name"], m["instrument"], m["rate"], m.get("status") or "", m.get("phone") or "", m.get("address") or ""]
+        for m in list_musicians()
+    ]
+
+
+def _venues_rows() -> list[list[Any]]:
+    return [
+        [v["id_venue"], v["venue_name"], v["address"], v["distance_category"], v.get("notes") or ""]
+        for v in list_venues()
+    ]
+
+
+def _booked_dates_rows() -> list[list[Any]]:
+    return [
+        [b["id_booked"], b["event_date"], b.get("description") or ""]
+        for b in list_booked_dates()
+    ]
+
+
+def _pricing_values_tuple() -> tuple[float, float, float, float, float, float, float, float]:
+    cfg = load_pricing_config()
+    tiers = cfg.get("travel_tiers") or {}
+    return (
+        float(cfg.get("base_rate_per_musician", 1200.0)),
+        float(cfg.get("management_fee", 2100.0)),
+        float(cfg.get("sound_total_fee", 3000.0)),
+        float(tiers.get("tier_1_local", 0.0)),
+        float(tiers.get("tier_2_central", 800.0)),
+        float(tiers.get("tier_3_remote", 1600.0)),
+        float(cfg.get("customer_range_min_offset", 700.0)),
+        float(cfg.get("customer_range_max_offset", 500.0)),
+    )
+
+
+def on_add_musician(name: str, instrument: str, rate: float, status: str, phone: str, address: str):
+    try:
+        new_id = add_musician(name, instrument, rate, status=status or "קבוע", phone=phone or "", address=address or "")
+        return _musicians_rows(), f"✅ נגן נוסף בהצלחה (#{new_id}).", "", "", 1200, "קבוע", "", ""
+    except (ValueError, Exception) as exc:
+        return _musicians_rows(), f"❌ שגיאה: {exc}", name, instrument, rate, status, phone, address
+
+
+def on_update_musician_rate(musician_id: float | None, new_rate: float):
+    if not musician_id:
+        return _musicians_rows(), "❌ יש להזין מזהה נגן לעדכון."
+    try:
+        ok = update_musician_rate(int(musician_id), float(new_rate))
+        msg = "✅ התעריף עודכן." if ok else "❌ לא נמצא נגן עם מזהה זה."
+        return _musicians_rows(), msg
+    except (ValueError, Exception) as exc:
+        return _musicians_rows(), f"❌ שגיאה: {exc}"
+
+
+def on_delete_musician(musician_id: float | None):
+    if not musician_id:
+        return _musicians_rows(), "❌ יש להזין מזהה נגן למחיקה."
+    ok = delete_musician(int(musician_id))
+    return _musicians_rows(), ("✅ הנגן נמחק." if ok else "❌ לא נמצא נגן עם מזהה זה.")
+
+
+def on_add_venue(venue_name: str, address: str, distance_category: int, notes: str):
+    try:
+        new_id = add_venue(venue_name, address, int(distance_category), notes=notes or "")
+        return _venues_rows(), f"✅ אולם נוסף בהצלחה (#{new_id}).", "", "", 1, ""
+    except (ValueError, Exception) as exc:
+        return _venues_rows(), f"❌ שגיאה: {exc}", venue_name, address, distance_category, notes
+
+
+def on_delete_venue(venue_id: float | None):
+    if not venue_id:
+        return _venues_rows(), "❌ יש להזין מזהה אולם למחיקה."
+    ok = delete_venue(int(venue_id))
+    return _venues_rows(), ("✅ האולם נמחק." if ok else "❌ לא נמצא אולם עם מזהה זה.")
+
+
+def on_add_booked_date(event_date: str, description: str):
+    try:
+        new_id = add_booked_date(event_date, description or "")
+        return _booked_dates_rows(), f"✅ התאריך נשמר ביומן (#{new_id}).", "", ""
+    except (ValueError, Exception) as exc:
+        return _booked_dates_rows(), f"❌ שגיאה (פורמט נדרש YYYY-MM-DD): {exc}", event_date, description
+
+
+def on_delete_booked_date(booked_id: float | None):
+    if not booked_id:
+        return _booked_dates_rows(), "❌ יש להזין מזהה תאריך למחיקה."
+    ok = delete_booked_date(int(booked_id))
+    return _booked_dates_rows(), ("✅ התאריך הוסר מהיומן." if ok else "❌ לא נמצא תאריך עם מזהה זה.")
+
+
+def on_save_pricing_config(
+    base_rate: float,
+    mgmt_fee: float,
+    sound_fee: float,
+    tier_1: float,
+    tier_2: float,
+    tier_3: float,
+    min_offset: float,
+    max_offset: float,
+):
+    try:
+        save_pricing_config(
+            base_rate_per_musician=base_rate,
+            management_fee=mgmt_fee,
+            sound_total_fee=sound_fee,
+            tier_1_local=tier_1,
+            tier_2_central=tier_2,
+            tier_3_remote=tier_3,
+            customer_range_min_offset=min_offset,
+            customer_range_max_offset=max_offset,
+        )
+        return "✅ הגדרות המחירון נשמרו ב-rules_config.json."
+    except Exception as exc:
+        return f"❌ שגיאה בשמירת המחירון: {exc}"
 
 
 def create_app() -> gr.Blocks:
@@ -1969,6 +2099,80 @@ def create_app() -> gr.Blocks:
                         btn_close_deal = gr.Button("סמן כסגורה ✅", variant="primary")
                         btn_cancel_deal = gr.Button("סמן כמבוטלת ❌", variant="stop")
                         btn_ready_deal = gr.Button("החזר למוכנה ⏳", variant="secondary")
+                        btn_in_progress_deal = gr.Button("העבר לבתהליך 🔄", variant="secondary")
+
+            with gr.Accordion("⚙️ ניהול מאגר נתונים ומחירון (DB + rules_config.json)", open=False):
+                with gr.Tabs():
+                    with gr.Tab("🎻 נגנים"):
+                        musicians_table = gr.Dataframe(
+                            headers=["מזהה", "שם", "כלי", "תעריף (₪)", "סטטוס", "טלפון", "כתובת"],
+                            datatype=["number", "str", "str", "number", "str", "str", "str"],
+                            interactive=False,
+                            value=_musicians_rows,
+                        )
+                        with gr.Row():
+                            m_name = gr.Textbox(label="שם נגן")
+                            m_inst = gr.Textbox(label="כלי נגינה")
+                            m_rate = gr.Number(label="תעריף (₪)", value=1200)
+                            m_status = gr.Dropdown(label="סטטוס", choices=["קבוע", "מחליף", "מיוחד"], value="קבוע")
+                            m_phone = gr.Textbox(label="טלפון (אופציונלי)")
+                            m_addr = gr.Textbox(label="יישוב/כתובת (אופציונלי)")
+                        with gr.Row():
+                            btn_add_musician = gr.Button("➕ הוסף נגן", variant="primary")
+                            m_target_id = gr.Number(label="מזהה נגן לעדכון/מחיקה", precision=0)
+                            m_new_rate = gr.Number(label="תעריף חדש (₪)", value=1200)
+                            btn_update_musician = gr.Button("💾 עדכן תעריף")
+                            btn_delete_musician = gr.Button("🗑️ מחק נגן", variant="stop")
+                        musician_msg = gr.Markdown()
+
+                    with gr.Tab("🏛️ אולמות"):
+                        venues_table = gr.Dataframe(
+                            headers=["מזהה", "שם אולם", "כתובת/עיר", "קטגוריית מרחק (1-3)", "הערות"],
+                            datatype=["number", "str", "str", "number", "str"],
+                            interactive=False,
+                            value=_venues_rows,
+                        )
+                        with gr.Row():
+                            v_name = gr.Textbox(label="שם אולם")
+                            v_addr = gr.Textbox(label="כתובת / עיר")
+                            v_dist = gr.Dropdown(label="קטגוריית מרחק", choices=[1, 2, 3], value=1)
+                            v_notes = gr.Textbox(label="הערות (אופציונלי)")
+                        with gr.Row():
+                            btn_add_venue = gr.Button("➕ הוסף אולם", variant="primary")
+                            v_target_id = gr.Number(label="מזהה אולם למחיקה", precision=0)
+                            btn_delete_venue = gr.Button("🗑️ מחק אולם", variant="stop")
+                        venue_msg = gr.Markdown()
+
+                    with gr.Tab("📅 יומן תאריכים תפוסים"):
+                        booked_table = gr.Dataframe(
+                            headers=["מזהה", "תאריך (YYYY-MM-DD)", "תיאור"],
+                            datatype=["number", "str", "str"],
+                            interactive=False,
+                            value=_booked_dates_rows,
+                        )
+                        with gr.Row():
+                            b_date = gr.Textbox(label="תאריך תפוס (YYYY-MM-DD)", placeholder="2027-08-12")
+                            b_desc = gr.Textbox(label="תיאור / הערה")
+                            btn_add_booked = gr.Button("➕ הוסף תאריך תפוס", variant="primary")
+                            b_target_id = gr.Number(label="מזהה תאריך למחיקה", precision=0)
+                            btn_delete_booked = gr.Button("🗑️ הסר תאריך", variant="stop")
+                        booked_msg = gr.Markdown()
+
+                    with gr.Tab("💰 הגדרות מחירון"):
+                        init_pricing = _pricing_values_tuple()
+                        with gr.Row():
+                            p_base = gr.Number(label="תעריף בסיס לנגן (₪)", value=init_pricing[0])
+                            p_mgmt = gr.Number(label="דמי ניהול (₪)", value=init_pricing[1])
+                            p_sound = gr.Number(label="עלות הגברה וסאונד (₪)", value=init_pricing[2])
+                        with gr.Row():
+                            p_t1 = gr.Number(label="נסיעות אזור 1 (מקומי)", value=init_pricing[3])
+                            p_t2 = gr.Number(label="נסיעות אזור 2 (מרכז)", value=init_pricing[4])
+                            p_t3 = gr.Number(label="נסיעות אזור 3 (מרוחק)", value=init_pricing[5])
+                        with gr.Row():
+                            p_min_off = gr.Number(label="מרווח תחתון לטווח לקוח (₪)", value=init_pricing[6])
+                            p_max_off = gr.Number(label="מרווח עליון לטווח לקוח (₪)", value=init_pricing[7])
+                            btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
+                        pricing_msg = gr.Markdown()
 
         dashboard_outputs = [
             kpi_html_box,
@@ -2020,12 +2224,54 @@ def create_app() -> gr.Blocks:
             (btn_close_deal, STATUS_CLOSED),
             (btn_cancel_deal, STATUS_CANCELLED),
             (btn_ready_deal, STATUS_READY),
+            (btn_in_progress_deal, STATUS_IN_PROGRESS),
         ):
             status_btn.click(
                 fn=lambda lid, flt, st=target_status: on_change_lead_status(lid, st, flt),
                 inputs=[lead_selector, status_filter],
                 outputs=dashboard_outputs,
             )
+
+        btn_add_musician.click(
+            fn=on_add_musician,
+            inputs=[m_name, m_inst, m_rate, m_status, m_phone, m_addr],
+            outputs=[musicians_table, musician_msg, m_name, m_inst, m_rate, m_status, m_phone, m_addr],
+        )
+        btn_update_musician.click(
+            fn=on_update_musician_rate,
+            inputs=[m_target_id, m_new_rate],
+            outputs=[musicians_table, musician_msg],
+        )
+        btn_delete_musician.click(
+            fn=on_delete_musician,
+            inputs=[m_target_id],
+            outputs=[musicians_table, musician_msg],
+        )
+        btn_add_venue.click(
+            fn=on_add_venue,
+            inputs=[v_name, v_addr, v_dist, v_notes],
+            outputs=[venues_table, venue_msg, v_name, v_addr, v_dist, v_notes],
+        )
+        btn_delete_venue.click(
+            fn=on_delete_venue,
+            inputs=[v_target_id],
+            outputs=[venues_table, venue_msg],
+        )
+        btn_add_booked.click(
+            fn=on_add_booked_date,
+            inputs=[b_date, b_desc],
+            outputs=[booked_table, booked_msg, b_date, b_desc],
+        )
+        btn_delete_booked.click(
+            fn=on_delete_booked_date,
+            inputs=[b_target_id],
+            outputs=[booked_table, booked_msg],
+        )
+        btn_save_pricing.click(
+            fn=on_save_pricing_config,
+            inputs=[p_base, p_mgmt, p_sound, p_t1, p_t2, p_t3, p_min_off, p_max_off],
+            outputs=[pricing_msg],
+        )
 
     return demo
 

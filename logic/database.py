@@ -791,6 +791,221 @@ def get_venues(
         conn.close()
 
 
+def _rules_config_path() -> Path:
+    """Resolve logic/rules_config.json path."""
+    return Path(__file__).resolve().parent / "rules_config.json"
+
+
+def list_musicians(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return all musicians ordered by id_musician DESC."""
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT id_musician, name, instrument, rate, status, phone, address, notes FROM musicians ORDER BY id_musician DESC"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def add_musician(
+    name: str,
+    instrument: str,
+    rate: float,
+    *,
+    status: str = "קבוע",
+    phone: str = "",
+    address: str = "",
+    notes: str = "",
+    db_path: str | Path | None = None,
+) -> int:
+    """Insert a new musician into `musicians` and return its id."""
+    cleaned_name = (name or "").strip()
+    cleaned_inst = (instrument or "").strip()
+    if not cleaned_name or not cleaned_inst:
+        raise ValueError("חובה להזין שם נגן וכלי נגינה.")
+    if float(rate) < 0:
+        raise ValueError("תעריף נגן חייב להיות מספר חיובי.")
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        INSERT INTO musicians (name, phone, address, instrument, rate, status, notes)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (cleaned_name, phone.strip(), address.strip(), cleaned_inst, float(rate), status.strip() or "קבוע", notes.strip()),
+    )
+    new_id = int(cursor.lastrowid)
+    conn.commit()
+    conn.close()
+    return new_id
+
+
+def update_musician_rate(musician_id: int, new_rate: float, db_path: str | Path | None = None) -> bool:
+    """Update a musician's rate by id_musician."""
+    if float(new_rate) < 0:
+        raise ValueError("תעריף נגן חייב להיות מספר חיובי.")
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute("UPDATE musicians SET rate = ? WHERE id_musician = ?", (float(new_rate), int(musician_id)))
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def delete_musician(musician_id: int, db_path: str | Path | None = None) -> bool:
+    """Delete a musician by id_musician."""
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM musicians WHERE id_musician = ?", (int(musician_id),))
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def list_venues(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return all venues ordered by id_venue DESC."""
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT id_venue, venue_name, address, distance_category, notes FROM venues ORDER BY id_venue DESC"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def add_venue(
+    venue_name: str,
+    address: str,
+    distance_category: int = 1,
+    *,
+    notes: str = "",
+    db_path: str | Path | None = None,
+) -> int:
+    """Insert a new venue into `venues` and return its id."""
+    cleaned_name = (venue_name or "").strip()
+    cleaned_addr = (address or "").strip()
+    if not cleaned_name or not cleaned_addr:
+        raise ValueError("חובה להזין שם אולם וכתובת/עיר.")
+    cat = int(distance_category)
+    if cat not in (1, 2, 3):
+        raise ValueError("קטגוריית מרחק חייבת להיות 1, 2 או 3.")
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO venues (venue_name, address, distance_category, notes) VALUES (?, ?, ?, ?)",
+        (cleaned_name, cleaned_addr, cat, notes.strip()),
+    )
+    new_id = int(cursor.lastrowid)
+    conn.commit()
+    conn.close()
+    return new_id
+
+
+def delete_venue(venue_id: int, db_path: str | Path | None = None) -> bool:
+    """Delete a venue by id_venue."""
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM venues WHERE id_venue = ?", (int(venue_id),))
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def list_booked_dates(db_path: str | Path | None = None) -> list[dict[str, Any]]:
+    """Return all booked dates ordered chronologically."""
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT id_booked, event_date, description FROM booked_dates ORDER BY event_date ASC"
+    ).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def add_booked_date(
+    event_date: str,
+    description: str = "",
+    db_path: str | Path | None = None,
+) -> int:
+    """Insert a booked date (YYYY-MM-DD) into `booked_dates`."""
+    cleaned_date = (event_date or "").strip()
+    if not cleaned_date:
+        raise ValueError("חובה להזין תאריך בפורמט YYYY-MM-DD.")
+    datetime.strptime(cleaned_date, "%Y-%m-%d")
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO booked_dates (event_date, description) VALUES (?, ?)",
+        (cleaned_date, description.strip()),
+    )
+    new_id = int(cursor.lastrowid)
+    conn.commit()
+    conn.close()
+    return new_id
+
+
+def delete_booked_date(booked_id: int, db_path: str | Path | None = None) -> bool:
+    """Delete a booked date by id_booked."""
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM booked_dates WHERE id_booked = ?", (int(booked_id),))
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+
+def load_pricing_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Read the pricing section from rules_config.json."""
+    path = Path(config_path) if config_path else _rules_config_path()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return dict(data.get("pricing") or {})
+
+
+def save_pricing_config(
+    *,
+    base_rate_per_musician: float,
+    management_fee: float,
+    sound_total_fee: float,
+    tier_1_local: float,
+    tier_2_central: float,
+    tier_3_remote: float,
+    customer_range_min_offset: float,
+    customer_range_max_offset: float,
+    config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Update pricing parameters in rules_config.json while preserving thresholds and seasonal rules."""
+    path = Path(config_path) if config_path else _rules_config_path()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    pricing = dict(data.get("pricing") or {})
+    pricing["base_rate_per_musician"] = float(base_rate_per_musician)
+    pricing["management_fee"] = float(management_fee)
+    pricing["sound_total_fee"] = float(sound_total_fee)
+    pricing["travel_tiers"] = {
+        "tier_1_local": float(tier_1_local),
+        "tier_2_central": float(tier_2_central),
+        "tier_3_remote": float(tier_3_remote),
+    }
+    pricing["customer_range_min_offset"] = float(customer_range_min_offset)
+    pricing["customer_range_max_offset"] = float(customer_range_max_offset)
+    data["pricing"] = pricing
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return pricing
+
+
 if __name__ == "__main__":
     init_db()
     print("כל 4 הטבלאות (נגנים, אולמות, יומן תפוס ולידים) אותחלו בהצלחה!")

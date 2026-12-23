@@ -12,7 +12,7 @@ The system is a hybrid AI pre-sales and booking agent tailored exclusively for *
 * **Core Engineering Philosophy:** Combine **Generative AI** (for natural Hebrew conversation, entity extraction, and document-grounded Q&A) with **Deterministic Code** (for calendar availability checks, rule-based lead filtering, and exact mathematical pricing—eliminating LLM hallucinations).
 * **Target Users:**
   1. **Engaged Couples / Event Planners:** Interact via a direct-link Customer Chat UI (`/`) in a unified, single-viewport WhatsApp-style conversational flow (with a collapsible "כפתורים מהירים" toggle for optional quick-reply starter buttons, never blocking free-text questions) to inquire about the band, specify event needs, and receive an initial specification & price range.
-  2. **Band Managers:** Interact via the dedicated Internal CRM Dashboard (`/manager`) to view status statistics cards, filter leads by status (**In Progress / בתהליך**, **Ready / מוכנות**, **Closed / סגורות**, **Cancelled / מבוטלות**), inspect event details (including `band_size` / `מס' נגנים`), conversation summaries & transcripts alongside both the customer-facing price range and the exact deterministic cost breakdown, and approve/close or cancel leads.
+  2. **Band Managers:** Interact via the dedicated Internal CRM Dashboard (`/manager`) to view status statistics cards, filter leads by status (**In Progress / בתהליך**, **Ready / מוכנות**, **Closed / סגורות**, **Cancelled / מבוטלות**), inspect event details (including `band_size` / `מס' נגנים`), conversation summaries & transcripts alongside both the customer-facing price range and the exact deterministic cost breakdown, transition leads between statuses (including moving back to **בתהליך**), and manage local DB tables (`musicians`, `venues`, `booked_dates`) and `rules_config.json` pricing parameters.
 
 ---
 
@@ -24,6 +24,7 @@ The system is a hybrid AI pre-sales and booking agent tailored exclusively for *
    * Estimated Guest Count (`guests_count`)
    * Event Type / Nature (`event_type`)
    * Preferred Musical Style & Band Size (`musical_style`, `band_size`)
+   * Couple / Client Name & Contact (`client_name`, optional `client_phone`) — captured naturally in conversation, via deterministic extraction, or via quick-reply starter.
 2. **Document-Grounded Q&A (RAG):** At any point during the conversation, the user may ask technical or artistic questions (repertoire, lineup options, sound/lighting requirements, electricity specs). The agent must answer **strictly** based on the band's local knowledge base documents—never inventing songs or capabilities.
 3. **Deterministic Availability & Disqualification Check:** Once mandatory parameters are gathered, the AI invokes a deterministic Python tool (`check_availability_and_rules`) to check the local calendar database and evaluate threshold rules (e.g., geographic distance limits, supported event types, minimum budget/guests).
    * *Rule:* If the lead violates any threshold or the date is booked, the agent politely declines the lead and clearly explains the reason.
