@@ -7,6 +7,7 @@ recoverable error handling in `execute_tool_calls`.
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import sqlite3
@@ -22,7 +23,8 @@ from logic.database import (
     get_venues,
     save_lead,
 )
-from logic.rules_engine import check_availability_and_rules, check_date_availability
+from logic.rules_engine import check_availability_and_rules
+from logic.rules_engine import check_date_availability as _raw_check_date_availability
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -88,6 +90,23 @@ def _fallback_calculate_quote(
     }
 
 
+def check_date_availability(date: str) -> dict[str, Any]:
+    """Check calendar availability, past-date validity, and >6-month confirmation flag."""
+    cleaned_date = _validate_iso_date(date)
+    res = check_availability_and_rules(date=cleaned_date)
+    out: dict[str, Any] = {
+        "date": cleaned_date,
+        "available": bool(res.get("is_valid")),
+        "is_valid": bool(res.get("is_valid")),
+    }
+    if res.get("disqualification_reason"):
+        out["disqualification_reason"] = res["disqualification_reason"]
+    if res.get("date_confirmation_needed"):
+        out["date_confirmation_needed"] = True
+        out["date_confirmation_note"] = res.get("date_confirmation_note")
+    return out
+
+
 def lookup_band_resources(
     resource_type: str,
     query: str | None = None,
@@ -129,8 +148,15 @@ def lookup_band_resources(
             "items": items,
         }
         if not items:
+            if query and query.strip():
+                all_musicians = get_musicians(include_sound_crew=False, limit=200)
+                names_map = {m["name"]: m for m in all_musicians}
+                close = difflib.get_close_matches(query.strip(), list(names_map.keys()), n=3, cutoff=0.6)
+                if close:
+                    result["suggestions"] = [names_map[name] for name in close]
             result["note"] = (
-                "No matching musicians found in the database. Do not invent musician names or rates."
+                "No matching musicians found in the database. Do not invent musician names or rates. "
+                "If 'suggestions' are provided, ask the customer if they meant one of those."
             )
         elif truncated:
             result["note"] = (
@@ -172,8 +198,18 @@ def lookup_band_resources(
         "items": enriched_venues,
     }
     if not enriched_venues:
+        if query and query.strip():
+            all_venues = get_venues(limit=200)
+            venue_names = {v["venue_name"]: v for v in all_venues}
+            close = difflib.get_close_matches(query.strip(), list(venue_names.keys()), n=3, cutoff=0.6)
+            if close:
+                result["suggestions"] = [
+                    {**venue_names[name], "travel_surcharge": tier_map.get(venue_names[name]["distance_category"], 0.0)}
+                    for name in close
+                ]
         result["note"] = (
-            "No matching venues found in the database. Do not invent venue recognition or travel surcharges."
+            "No matching venues found in the database. Do not invent venue recognition or travel surcharges. "
+            "If 'suggestions' are provided, ask the customer if they meant one of those."
         )
     elif truncated:
         result["note"] = (
@@ -191,6 +227,8 @@ def calculate_quote(
     band_size: int,
     sound_required: bool,
     requested_musicians: list[str] | None = None,
+    wedding_format: str = "full_wedding",
+    dj_overtime_half_hours: int = 0,
 ) -> dict[str, Any]:
     """Calculate a deterministic price range and exact manager breakdown.
 
@@ -210,6 +248,8 @@ def calculate_quote(
         raise ValueError("sound_required must be a boolean.")
     if requested_musicians is not None and not isinstance(requested_musicians, list):
         raise ValueError("requested_musicians must be a list of musician names or null.")
+    if isinstance(dj_overtime_half_hours, bool) or not isinstance(dj_overtime_half_hours, int) or dj_overtime_half_hours < 0:
+        raise ValueError("dj_overtime_half_hours must be a non-negative integer.")
 
     try:
         return pricing_calc.calculate_quote(
@@ -220,6 +260,8 @@ def calculate_quote(
             band_size,
             sound_required,
             requested_musicians=requested_musicians,
+            wedding_format=wedding_format or "full_wedding",
+            dj_overtime_half_hours=dj_overtime_half_hours,
         )
     except NotImplementedError:
         return _fallback_calculate_quote(
@@ -286,6 +328,13 @@ tools: list[dict[str, Any]] = [
                             "'אירוע חברה', 'אירוע פרטי'). Pass null if unknown."
                         ),
                     },
+                    "budget": {
+                        "type": ["number", "null"],
+                        "description": (
+                            "Optional customer budget in NIS if mentioned by the customer "
+                            "(minimum 4,000 NIS). Pass null if unknown."
+                        ),
+                    },
                 },
                 "required": ["date"],
                 "additionalProperties": False,
@@ -338,6 +387,30 @@ tools: list[dict[str, Any]] = [
                         "description": (
                             "Optional list of specific musician names requested from the band database "
                             "to replace standard musician slots."
+                        ),
+                    },
+                    "wedding_format": {
+                        "type": "string",
+                        "enum": [
+                            "full_wedding",
+                            "one_round",
+                            "chuppah_only",
+                            "one_round_with_dj",
+                            "two_rounds_with_dj",
+                        ],
+                        "description": (
+                            "Wedding structure/format: 'full_wedding' (default, 2 rounds), "
+                            "'one_round' (1 round, same band price), 'chuppah_only' (3-musician Chuppah & "
+                            "reception package at 4,000 NIS + travel), 'one_round_with_dj' (band + 2,000 NIS DJ), "
+                            "or 'two_rounds_with_dj' (band + 2,000 NIS DJ + soundman overtime)."
+                        ),
+                    },
+                    "dj_overtime_half_hours": {
+                        "type": "integer",
+                        "description": (
+                            "Required when wedding_format is 'two_rounds_with_dj': estimated extra DJ time "
+                            "beyond the band's 5 standard hours, in half-hour units (e.g., 2 for 1 hour = 600 NIS "
+                            "for the sound technician at 300 NIS per half hour). Use 0 for other formats."
                         ),
                     },
                 },
@@ -438,6 +511,8 @@ tools: list[dict[str, Any]] = [
                                     "travel_surcharge": {"type": "number"},
                                     "sound_equipment_cost": {"type": "number"},
                                     "seasonal_adjustment": {"type": "number"},
+                                    "dj_addon_cost": {"type": "number"},
+                                    "soundman_overtime_cost": {"type": "number"},
                                     "total_exact_price": {"type": "number"},
                                 },
                                 "required": [

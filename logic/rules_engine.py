@@ -17,6 +17,8 @@ Functions:
 
 import json
 import sqlite3
+from datetime import date as dt_date
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -62,46 +64,59 @@ def check_date_availability(date: str, db_path: str | None = None) -> bool:
         return True
 
 
+def _is_location_recognized(
+    location: str,
+    home_base_locations: list[str],
+    db_path: str | None = None,
+) -> bool:
+    """Return True if location matches a home base or a known venue/city in the venues table."""
+    cleaned = location.strip()
+    lowered = cleaned.lower()
+    if any(home.lower() in lowered for home in home_base_locations):
+        return True
+
+    resolved_db = _get_db_path(db_path)
+    if not resolved_db.exists():
+        return True
+
+    try:
+        conn = sqlite3.connect(resolved_db)
+        cursor = conn.cursor()
+        cursor.execute("SELECT venue_name, address FROM venues")
+        venues = cursor.fetchall()
+        conn.close()
+    except sqlite3.Error:
+        return True
+
+    if not venues:
+        return True
+
+    for venue_name, address in venues:
+        v_clean = (venue_name or "").strip()
+        a_clean = (address or "").strip()
+        if cleaned == v_clean or cleaned == a_clean:
+            return True
+        if len(cleaned) >= 2 and (
+            (v_clean and (v_clean in cleaned or cleaned in v_clean))
+            or (a_clean and (a_clean in cleaned or cleaned in a_clean))
+        ):
+            return True
+
+    return False
+
+
 def check_availability_and_rules(
     date: str,
     location: str | None = None,
     guests_count: int | None = None,
     event_type: str | None = None,
+    budget: float | None = None,
     db_path: str | None = None,
 ) -> dict[str, Any]:
-    """Verify calendar availability and threshold rules.
-
-    Parameters
-    ----------
-    date : str
-        Mandatory event date in YYYY-MM-DD format.
-    location : Optional[str]
-        Event venue or city (checked against distance/regional boundaries if provided).
-    guests_count : Optional[int]
-        Estimated number of guests (checked against min/max thresholds if provided).
-    event_type : Optional[str]
-        Nature of event (wedding, bar mitzvah, etc., checked against supported types).
-    db_path : Optional[str]
-        Optional custom path to SQLite database.
-
-    Returns
-    -------
-    dict:
-        {
-            "is_valid": bool,
-            "disqualification_reason": str | None
-        }
-    """
-    # 1. Calendar availability check (Mandatory gate)
-    if not check_date_availability(date, db_path=db_path):
-        return {
-            "is_valid": False,
-            "disqualification_reason": "Requested date is already booked.",
-        }
-
+    """Verify calendar availability, date sanity, distance/location rules, and thresholds."""
     # Load thresholds from config if available
     config_path = _get_config_path()
-    thresholds = {}
+    thresholds: dict[str, Any] = {}
     if config_path.exists():
         try:
             with open(config_path, "r", encoding="utf-8") as f:
@@ -110,11 +125,80 @@ def check_availability_and_rules(
         except (json.JSONDecodeError, OSError):
             thresholds = {}
 
+    # 0. Date sanity checks (past date & >6 months confirmation)
+    try:
+        parsed_date = datetime.strptime(date.strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return {
+            "is_valid": False,
+            "disqualification_reason": f"פורמט תאריך לא תקין: '{date}'. נדרש YYYY-MM-DD.",
+        }
+
+    today = dt_date.today()
+    if parsed_date < today:
+        return {
+            "is_valid": False,
+            "disqualification_reason": "התאריך המבוקש כבר עבר ולא ניתן לקבוע אליו אירוע.",
+        }
+
+    confirm_days = int(thresholds.get("date_confirmation_days", 180))
+    date_confirmation_needed = (parsed_date - today).days > confirm_days
+    date_confirmation_note = (
+        "התאריך המבוקש רחוק ביותר מ-6 חודשים מהיום — יש לוודא מול הלקוח שאכן התכוון לתאריך זה."
+        if date_confirmation_needed
+        else None
+    )
+
+    # 1. Calendar availability check (Mandatory gate)
+    if not check_date_availability(date, db_path=db_path):
+        return {
+            "is_valid": False,
+            "disqualification_reason": "Requested date is already booked.",
+        }
+
     min_guests = thresholds.get("min_guests", 50)
     max_guests = thresholds.get("max_guests", 1500)
+    min_budget = float(thresholds.get("min_budget", 4000.0))
     supported_types = thresholds.get("supported_event_types", [])
+    home_base_locations = thresholds.get("home_base_locations", ["ירושלים", "jerusalem"])
+    blocked_locations = thresholds.get(
+        "blocked_locations",
+        ["חו\"ל", "חול", "abroad", "אילת", "eilat", "מצפה רמון", "mitzpe ramon"],
+    )
 
-    # 2. Guest count threshold check (if provided)
+    # 2. Location & geographic distance boundary checks (if provided)
+    if location and location.strip():
+        loc_lower = location.strip().lower()
+        if any(blocked.lower() in loc_lower for blocked in blocked_locations):
+            return {
+                "is_valid": False,
+                "requires_manager_escalation": True,
+                "disqualification_reason": (
+                    "אירועים בחו\"ל או דרומה ממצפה רמון (כולל אילת והערבה) דורשים שיחה וטיפול ישיר "
+                    "מול מנהל הלהקה — אין לסוכן הרשאה לתמחר אירועים באזורים אלו."
+                ),
+            }
+        if not _is_location_recognized(location, home_base_locations, db_path=db_path):
+            return {
+                "is_valid": False,
+                "requires_manager_escalation": True,
+                "disqualification_reason": (
+                    f"המיקום '{location.strip()}' אינו מופיע ברשימת הערים והאולמות המוכרים במערכת — "
+                    "יש להעביר את הפנייה לטיפול ישיר של מנהל הלהקה."
+                ),
+            }
+
+    # 3. Minimum budget check (if provided)
+    if budget is not None and float(budget) < min_budget:
+        return {
+            "is_valid": False,
+            "disqualification_reason": (
+                f"תקציב של {float(budget):,.0f} ₪ נמוך מהמינימום האפשרי ({min_budget:,.0f} ₪ "
+                "עבור חבילת כיסא כלה וחופה בלבד)."
+            ),
+        }
+
+    # 4. Guest count threshold check (if provided)
     if guests_count is not None:
         if guests_count < min_guests:
             return {
@@ -127,7 +211,7 @@ def check_availability_and_rules(
                 "disqualification_reason": f"Guest count ({guests_count}) exceeds maximum supported threshold of {max_guests}.",
             }
 
-    # 3. Event type verification (if provided)
+    # 5. Event type verification (if provided)
     if event_type and supported_types:
         normalized_event = event_type.strip().lower()
         normalized_supported = [t.lower() for t in supported_types]
@@ -137,7 +221,11 @@ def check_availability_and_rules(
                 "disqualification_reason": f"Event type '{event_type}' is not supported.",
             }
 
-    return {
+    result: dict[str, Any] = {
         "is_valid": True,
         "disqualification_reason": None,
     }
+    if date_confirmation_needed:
+        result["date_confirmation_needed"] = True
+        result["date_confirmation_note"] = date_confirmation_note
+    return result

@@ -21,6 +21,10 @@ _DEFAULT_PRICING_CONFIG: dict[str, Any] = {
     "base_rate_per_musician": 1200.0,
     "management_fee": 2100.0,
     "sound_total_fee": 3000.0,
+    "chuppah_only_base_price": 4000.0,
+    "chuppah_only_musician_deduction": 900.0,
+    "dj_addon_fee": 2000.0,
+    "soundman_overtime_per_half_hour": 300.0,
     "travel_tiers": {
         "tier_1_local": 0.0,
         "tier_2_central": 800.0,
@@ -39,6 +43,58 @@ _DEFAULT_PRICING_CONFIG: dict[str, Any] = {
 }
 
 _HOME_BASE_LOCATIONS = {"ירושלים", "jerusalem"}
+
+SUPPORTED_WEDDING_FORMATS = (
+    "full_wedding",
+    "one_round",
+    "chuppah_only",
+    "one_round_with_dj",
+    "two_rounds_with_dj",
+)
+
+_WEDDING_FORMAT_ALIASES: dict[str, str] = {
+    "full_wedding": "full_wedding",
+    "full": "full_wedding",
+    "חתונה מלאה": "full_wedding",
+    "שני סבבים": "full_wedding",
+    "two_rounds": "full_wedding",
+    "2_rounds": "full_wedding",
+    "one_round": "one_round",
+    "סבב אחד": "one_round",
+    "1_round": "one_round",
+    "chuppah_only": "chuppah_only",
+    "chuppah": "chuppah_only",
+    "רק כיסא כלה וחופה": "chuppah_only",
+    "רק כסא כלה וחופה": "chuppah_only",
+    "כיסא כלה וחופה": "chuppah_only",
+    "כסא כלה וחופה": "chuppah_only",
+    "חופה בלבד": "chuppah_only",
+    "one_round_with_dj": "one_round_with_dj",
+    "1_round_dj": "one_round_with_dj",
+    "סבב אחד + dj": "one_round_with_dj",
+    "סבב אחד ו-dj": "one_round_with_dj",
+    "סבב אחד ודיג'יי": "one_round_with_dj",
+    "two_rounds_with_dj": "two_rounds_with_dj",
+    "2_rounds_dj": "two_rounds_with_dj",
+    "שני סבבים + dj": "two_rounds_with_dj",
+    "2 סבבים + dj": "two_rounds_with_dj",
+    "שני סבבים ו-dj": "two_rounds_with_dj",
+    "שני סבבים ודיג'יי": "two_rounds_with_dj",
+}
+
+
+def normalize_wedding_format(wedding_format: str | None) -> str:
+    """Normalize wedding format string or Hebrew alias into a canonical format key."""
+    if wedding_format is None or not str(wedding_format).strip():
+        return "full_wedding"
+    cleaned = str(wedding_format).strip().lower()
+    canonical = _WEDDING_FORMAT_ALIASES.get(cleaned)
+    if canonical is None:
+        raise ValueError(
+            f"Unsupported wedding_format '{wedding_format}'. "
+            f"Expected one of: {', '.join(SUPPORTED_WEDDING_FORMATS)}."
+        )
+    return canonical
 
 
 def _get_config_path() -> Path:
@@ -77,21 +133,14 @@ def _normalize_requested_musicians(
     return [item.strip() for item in raw_items if isinstance(item, str) and item.strip()]
 
 
-def _lookup_musicians_cost(
-    band_size: int,
-    base_rate: float,
-    requested_musicians: list[str] | str | None,
+def _fetch_requested_musician_rates(
+    names: list[str],
+    fallback_rate: float,
     resolved_db: Path,
-) -> tuple[float, list[str]]:
-    """Calculate total musician cost, replacing base slots with specific DB rates when requested."""
-    names = _normalize_requested_musicians(requested_musicians)
-    if len(names) > band_size:
-        raise ValueError(
-            f"Requested {len(names)} specific musicians, which exceeds band_size ({band_size})."
-        )
-
+) -> tuple[list[float], list[str]]:
+    """Fetch individual musician rates from SQLite, falling back to fallback_rate if not found."""
     if not names:
-        return float(band_size) * base_rate, []
+        return [], []
 
     notes: list[str] = []
     special_rates: list[float] = []
@@ -120,20 +169,40 @@ def _lookup_musicians_cost(
                     rate = float(row[0])
 
             if rate is None:
-                special_rates.append(base_rate)
+                special_rates.append(fallback_rate)
                 notes.append(
-                    f"הנגן '{name}' לא נמצא במסד הנתונים, ולכן חושב לפי תעריף הבסיס ({base_rate:,.0f} ₪)."
+                    f"הנגן '{name}' לא נמצא במסד הנתונים, ולכן חושב לפי תעריף הבסיס ({fallback_rate:,.0f} ₪)."
                 )
             else:
                 special_rates.append(rate)
     except sqlite3.Error:
         remaining = len(names) - len(special_rates)
-        special_rates.extend([base_rate] * max(0, remaining))
+        special_rates.extend([fallback_rate] * max(0, remaining))
         notes.append("שגיאה בגישה לטבלת הנגנים; הנגנים המבוקשים חושבו לפי תעריף בסיס.")
     finally:
         if conn is not None:
             conn.close()
 
+    return special_rates, notes
+
+
+def _lookup_musicians_cost(
+    band_size: int,
+    base_rate: float,
+    requested_musicians: list[str] | str | None,
+    resolved_db: Path,
+) -> tuple[float, list[str]]:
+    """Calculate total musician cost, replacing base slots with specific DB rates when requested."""
+    names = _normalize_requested_musicians(requested_musicians)
+    if len(names) > band_size:
+        raise ValueError(
+            f"Requested {len(names)} specific musicians, which exceeds band_size ({band_size})."
+        )
+
+    if not names:
+        return float(band_size) * base_rate, []
+
+    special_rates, notes = _fetch_requested_musician_rates(names, base_rate, resolved_db)
     standard_slots = band_size - len(names)
     total_cost = (float(standard_slots) * base_rate) + sum(special_rates)
     return total_cost, notes
@@ -217,6 +286,8 @@ def calculate_quote(
     band_size: int,
     sound_required: bool,
     requested_musicians: list[str] | str | None = None,
+    wedding_format: str = "full_wedding",
+    dj_overtime_half_hours: int = 0,
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Calculate deterministic customer price range and exact manager cost breakdown."""
@@ -232,42 +303,92 @@ def calculate_quote(
         raise ValueError("band_size must be a positive integer.")
     if not isinstance(sound_required, bool):
         raise TypeError("sound_required must be a boolean.")
+    if isinstance(dj_overtime_half_hours, bool) or not isinstance(dj_overtime_half_hours, int) or dj_overtime_half_hours < 0:
+        raise ValueError("dj_overtime_half_hours must be a non-negative integer.")
+
+    normalized_format = normalize_wedding_format(wedding_format)
+    if normalized_format == "two_rounds_with_dj" and dj_overtime_half_hours <= 0:
+        raise ValueError(
+            "For 'two_rounds_with_dj', dj_overtime_half_hours must be a positive integer "
+            "(estimated extra DJ time in half-hour units so the sound technician can be scheduled)."
+        )
 
     config = _load_pricing_config()
     resolved_db = get_db_path(db_path)
 
-    base_rate = float(config.get("base_rate_per_musician", 1200.0))
-    management_fee = float(config.get("management_fee", 2100.0))
-    sound_total_fee = float(config.get("sound_total_fee", 3000.0))
     travel_tiers = config.get("travel_tiers", {})
-    seasonal_cfg = config.get("seasonal_adjustments", {})
-
-    base_musicians_cost, notes = _lookup_musicians_cost(
-        band_size=band_size,
-        base_rate=base_rate,
-        requested_musicians=requested_musicians,
-        resolved_db=resolved_db,
-    )
-    sound_equipment_cost = sound_total_fee if sound_required else 0.0
     travel_surcharge, location_recognized, location_note = _lookup_travel_surcharge(
         location=location,
         travel_tiers=travel_tiers,
         resolved_db=resolved_db,
     )
-    if location_note:
-        notes.append(location_note)
 
-    subtotal = base_musicians_cost + management_fee + travel_surcharge + sound_equipment_cost
-    multiplier = _get_seasonal_multiplier(date, seasonal_cfg)
-    seasonal_adjustment = round(subtotal * (multiplier - 1.0), 2)
-    total_exact_price = round(subtotal + seasonal_adjustment, 2)
+    if normalized_format == "chuppah_only":
+        package_base = float(config.get("chuppah_only_base_price", 4000.0))
+        deduction = float(config.get("chuppah_only_musician_deduction", 900.0))
+        names = _normalize_requested_musicians(requested_musicians)
+        if len(names) > 3:
+            raise ValueError(
+                f"Requested {len(names)} specific musicians for chuppah_only, which has a maximum of 3 musicians."
+            )
+        special_rates, notes = _fetch_requested_musician_rates(names, deduction, resolved_db)
+        if location_note:
+            notes.append(location_note)
 
-    min_offset = float(config.get("customer_range_min_offset", 700.0))
-    max_offset = float(config.get("customer_range_max_offset", 500.0))
-    min_price = round(max(0.0, total_exact_price - min_offset), 2)
-    max_price = round(total_exact_price + max_offset, 2)
+        base_musicians_cost = round(package_base - (len(names) * deduction) + sum(special_rates), 2)
+        management_fee = 0.0
+        sound_equipment_cost = 0.0
+        seasonal_adjustment = 0.0
+        dj_addon_cost = 0.0
+        soundman_overtime_cost = 0.0
+        total_exact_price = round(base_musicians_cost + travel_surcharge, 2)
+        min_price = total_exact_price
+        max_price = total_exact_price
+        is_exact_package = True
+    else:
+        base_rate = float(config.get("base_rate_per_musician", 1200.0))
+        management_fee = float(config.get("management_fee", 2100.0))
+        sound_total_fee = float(config.get("sound_total_fee", 3000.0))
+        seasonal_cfg = config.get("seasonal_adjustments", {})
+
+        base_musicians_cost, notes = _lookup_musicians_cost(
+            band_size=band_size,
+            base_rate=base_rate,
+            requested_musicians=requested_musicians,
+            resolved_db=resolved_db,
+        )
+        if location_note:
+            notes.append(location_note)
+
+        sound_equipment_cost = sound_total_fee if sound_required else 0.0
+        subtotal = base_musicians_cost + management_fee + travel_surcharge + sound_equipment_cost
+        multiplier = _get_seasonal_multiplier(date, seasonal_cfg)
+        seasonal_adjustment = round(subtotal * (multiplier - 1.0), 2)
+
+        dj_addon_cost = (
+            float(config.get("dj_addon_fee", 2000.0))
+            if normalized_format in {"one_round_with_dj", "two_rounds_with_dj"}
+            else 0.0
+        )
+        soundman_overtime_cost = (
+            float(dj_overtime_half_hours) * float(config.get("soundman_overtime_per_half_hour", 300.0))
+            if normalized_format == "two_rounds_with_dj"
+            else 0.0
+        )
+
+        total_exact_price = round(
+            subtotal + seasonal_adjustment + dj_addon_cost + soundman_overtime_cost,
+            2,
+        )
+        min_offset = float(config.get("customer_range_min_offset", 700.0))
+        max_offset = float(config.get("customer_range_max_offset", 500.0))
+        min_price = round(max(0.0, total_exact_price - min_offset), 2)
+        max_price = round(total_exact_price + max_offset, 2)
+        is_exact_package = False
 
     result: dict[str, Any] = {
+        "wedding_format": normalized_format,
+        "is_exact_package": is_exact_package,
         "customer_price_range": {
             "min_price": min_price,
             "max_price": max_price,
@@ -278,6 +399,8 @@ def calculate_quote(
             "travel_surcharge": round(travel_surcharge, 2),
             "sound_equipment_cost": round(sound_equipment_cost, 2),
             "seasonal_adjustment": seasonal_adjustment,
+            "dj_addon_cost": round(dj_addon_cost, 2),
+            "soundman_overtime_cost": round(soundman_overtime_cost, 2),
             "total_exact_price": total_exact_price,
         },
         "location_recognized": location_recognized,

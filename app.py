@@ -1862,7 +1862,7 @@ def _booked_dates_rows() -> list[list[Any]]:
     ]
 
 
-def _pricing_values_tuple() -> tuple[float, float, float, float, float, float, float, float]:
+def _pricing_values_tuple() -> tuple[float, ...]:
     cfg = load_pricing_config()
     tiers = cfg.get("travel_tiers") or {}
     return (
@@ -1874,6 +1874,10 @@ def _pricing_values_tuple() -> tuple[float, float, float, float, float, float, f
         float(tiers.get("tier_3_remote", 1600.0)),
         float(cfg.get("customer_range_min_offset", 700.0)),
         float(cfg.get("customer_range_max_offset", 500.0)),
+        float(cfg.get("chuppah_only_base_price", 4000.0)),
+        float(cfg.get("chuppah_only_musician_deduction", 900.0)),
+        float(cfg.get("dj_addon_fee", 2000.0)),
+        float(cfg.get("soundman_overtime_per_half_hour", 300.0)),
     )
 
 
@@ -1942,6 +1946,10 @@ def on_save_pricing_config(
     tier_3: float,
     min_offset: float,
     max_offset: float,
+    chuppah_base: float,
+    chuppah_deduction: float,
+    dj_addon: float,
+    soundman_overtime: float,
 ):
     try:
         save_pricing_config(
@@ -1953,6 +1961,10 @@ def on_save_pricing_config(
             tier_3_remote=tier_3,
             customer_range_min_offset=min_offset,
             customer_range_max_offset=max_offset,
+            chuppah_only_base_price=chuppah_base,
+            chuppah_only_musician_deduction=chuppah_deduction,
+            dj_addon_fee=dj_addon,
+            soundman_overtime_per_half_hour=soundman_overtime,
         )
         return "✅ הגדרות המחירון נשמרו ב-rules_config.json."
     except Exception as exc:
@@ -2284,7 +2296,12 @@ def create_app() -> gr.Blocks:
                         with gr.Row():
                             p_min_off = gr.Number(label="מרווח תחתון לטווח לקוח (₪)", value=init_pricing[6])
                             p_max_off = gr.Number(label="מרווח עליון לטווח לקוח (₪)", value=init_pricing[7])
-                            btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
+                        with gr.Row():
+                            p_chuppah = gr.Number(label="חבילת כיסא כלה וחופה בלבד (₪)", value=init_pricing[8])
+                            p_chuppah_ded = gr.Number(label="קיזוז נגן בחבילת חופה (₪)", value=init_pricing[9])
+                            p_dj = gr.Number(label="תוספת DJ (₪)", value=init_pricing[10])
+                            p_soundman_ot = gr.Number(label="תוספת סאונדמן לחצי שעה (₪)", value=init_pricing[11])
+                        btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
                         pricing_msg = gr.Markdown()
 
         dashboard_outputs = [
@@ -2430,7 +2447,20 @@ def create_app() -> gr.Blocks:
         )
         btn_save_pricing.click(
             fn=on_save_pricing_config,
-            inputs=[p_base, p_mgmt, p_sound, p_t1, p_t2, p_t3, p_min_off, p_max_off],
+            inputs=[
+                p_base,
+                p_mgmt,
+                p_sound,
+                p_t1,
+                p_t2,
+                p_t3,
+                p_min_off,
+                p_max_off,
+                p_chuppah,
+                p_chuppah_ded,
+                p_dj,
+                p_soundman_ot,
+            ],
             outputs=[pricing_msg],
         )
 

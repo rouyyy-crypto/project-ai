@@ -368,22 +368,72 @@ def get_lead_by_id(lead_id: int, db_path: str | Path | None = None) -> dict[str,
     return _row_to_lead_dict(row) if row else None
 
 
+def _build_closed_booking_description(lead_id: int, row: sqlite3.Row) -> str:
+    """Build a detailed booked_dates description for a closed lead, tagged with [lead:#id]."""
+    parts = [f"אירוע סגור [lead:#{int(lead_id)}]"]
+    if row["client_name"]:
+        parts.append(str(row["client_name"]).strip())
+    if row["event_type"]:
+        parts.append(str(row["event_type"]).strip())
+    if row["venue_name"]:
+        parts.append(f"אולם: {str(row['venue_name']).strip()}")
+    if row["guests_count"]:
+        parts.append(f"{int(row['guests_count'])} אורחים")
+    if row["band_size"]:
+        parts.append(f"{int(row['band_size'])} נגנים")
+    if row["client_phone"]:
+        parts.append(f"טל: {str(row['client_phone']).strip()}")
+    return " | ".join(parts)
+
+
 def update_lead_status(
     lead_id: int,
     new_status: str,
     db_path: str | Path | None = None,
 ) -> bool:
-    """Update lead status from the Manager Dashboard (e.g., close or cancel)."""
+    """Update lead status from the Manager Dashboard and sync booked_dates on close/reopen."""
     init_db(db_path)
     resolved = get_db_path(db_path)
     canonical = normalize_status(new_status)
     conn = sqlite3.connect(resolved)
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
+
+    cursor.execute(
+        """
+        SELECT status, client_name, client_phone, event_date, event_type, venue_name, guests_count, band_size
+        FROM leads
+        WHERE id_lead = ?
+        """,
+        (int(lead_id),),
+    )
+    lead_row = cursor.fetchone()
+    if lead_row is None:
+        conn.close()
+        return False
+
+    prev_status = normalize_status(lead_row["status"])
     cursor.execute(
         "UPDATE leads SET status = ?, updated_at = ? WHERE id_lead = ?",
         (canonical, _utc_now_iso(), int(lead_id)),
     )
     changed = cursor.rowcount > 0
+
+    event_date = (lead_row["event_date"] or "").strip()
+    lead_tag = f"%[lead:#{int(lead_id)}]%"
+
+    if canonical == STATUS_CLOSED and event_date:
+        desc = _build_closed_booking_description(int(lead_id), lead_row)
+        cursor.execute(
+            "INSERT OR IGNORE INTO booked_dates (event_date, description) VALUES (?, ?)",
+            (event_date, desc),
+        )
+    elif prev_status == STATUS_CLOSED and canonical != STATUS_CLOSED:
+        cursor.execute(
+            "DELETE FROM booked_dates WHERE description LIKE ?",
+            (lead_tag,),
+        )
+
     conn.commit()
     conn.close()
     return changed
@@ -1069,6 +1119,10 @@ def save_pricing_config(
     tier_3_remote: float,
     customer_range_min_offset: float,
     customer_range_max_offset: float,
+    chuppah_only_base_price: float | None = None,
+    chuppah_only_musician_deduction: float | None = None,
+    dj_addon_fee: float | None = None,
+    soundman_overtime_per_half_hour: float | None = None,
     config_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Update pricing parameters in rules_config.json while preserving thresholds and seasonal rules."""
@@ -1085,6 +1139,14 @@ def save_pricing_config(
     }
     pricing["customer_range_min_offset"] = float(customer_range_min_offset)
     pricing["customer_range_max_offset"] = float(customer_range_max_offset)
+    if chuppah_only_base_price is not None:
+        pricing["chuppah_only_base_price"] = float(chuppah_only_base_price)
+    if chuppah_only_musician_deduction is not None:
+        pricing["chuppah_only_musician_deduction"] = float(chuppah_only_musician_deduction)
+    if dj_addon_fee is not None:
+        pricing["dj_addon_fee"] = float(dj_addon_fee)
+    if soundman_overtime_per_half_hour is not None:
+        pricing["soundman_overtime_per_half_hour"] = float(soundman_overtime_per_half_hour)
     data["pricing"] = pricing
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return pricing
