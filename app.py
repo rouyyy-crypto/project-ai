@@ -395,6 +395,25 @@ button.wa-reset-btn,
     color: #f8fafc !important;
     text-align: center;
     white-space: nowrap;
+    direction: rtl;
+    unicode-bidi: embed;
+}
+
+.mgr-login-card {
+    width: 100% !important;
+    max-width: 480px !important;
+    margin: 18px auto 0 auto !important;
+    display: flex !important;
+    flex-direction: column !important;
+    gap: 12px !important;
+    direction: rtl !important;
+}
+
+.mgr-login-card input,
+.mgr-login-card label,
+.mgr-login-card span[data-testid="block-info"] {
+    direction: rtl !important;
+    unicode-bidi: plaintext !important;
 }
 
 .mgr-link-pill a {
@@ -2238,22 +2257,22 @@ def create_app() -> gr.Blocks:
                             הגישה לאזור הניהול, נתוני הלקוחות והתמחור מוגנת בסיסמה
                         </div>
                     </div>
-                    <div class="mgr-link-pill">
-                        קישור ישיר ללקוחות: <a href="/" target="_blank">/ (פתיחת צ'אט לקוח)</a>
+                    <div class="mgr-link-pill" dir="rtl">
+                        קישור ישיר ללקוחות: <a href="/" target="_blank" dir="ltr">/</a> (פתיחת צ'אט לקוח)
                     </div>
                 </div>
                 """,
                 elem_classes=["mgr-header-wrap"],
             )
-            with gr.Row():
+            with gr.Column(elem_classes=["mgr-login-card"]):
                 mgr_password_box = gr.Textbox(
                     label="סיסמת מנהל",
                     type="password",
                     placeholder="הזינו סיסמת מנהל...",
-                    scale=3,
+                    rtl=True,
                 )
-                mgr_login_btn = gr.Button("כניסה לדאשבורד", variant="primary", scale=1)
-            mgr_login_msg = gr.Markdown()
+                mgr_login_btn = gr.Button("כניסה לדאשבורד", variant="primary")
+                mgr_login_msg = gr.Markdown()
 
         with gr.Column(visible=False, elem_classes=["mgr-page"]) as mgr_dashboard_box:
             gr.HTML(
@@ -2266,8 +2285,8 @@ def create_app() -> gr.Blocks:
                             מעקב אחר שיחות מוכנות לאישור, עסקאות סגורות ושיחות שסוננו — כולל פירוט תמחור מדויק למנהל
                         </div>
                     </div>
-                    <div class="mgr-link-pill">
-                        קישור ישיר ללקוחות: <a href="/" target="_blank">/ (פתיחת צ'אט לקוח)</a>
+                    <div class="mgr-link-pill" dir="rtl">
+                        קישור ישיר ללקוחות: <a href="/" target="_blank" dir="ltr">/</a> (פתיחת צ'אט לקוח)
                     </div>
                 </div>
                 """,
