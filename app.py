@@ -1691,6 +1691,13 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
                 f"<li>שעות נוספות סאונדמן: <strong>{_format_currency(bd.get('soundman_overtime_cost', 0))}</strong></li>"
             )
         extra_breakdown_html = "".join(extra_breakdown_items)
+        manual_override_note = (
+            "<div style='font-size:0.85rem; color:#b45309; margin-top:4px;'>"
+            "*(המחיר הסופי עודכן ידנית ע\"י המנהל — פירוט הסעיפים המקורי מוצג לעיון בלבד)*"
+            "</div>"
+            if bd.get("manual_override")
+            else ""
+        )
         manager_exact_html = f"""
         <div class="quote-exact-box">
             <strong>הצעת מחיר מדויקת למנהל (פירוט דטרמיניסטי):</strong>
@@ -1705,6 +1712,7 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
             <div style="margin-top:8px; font-size:1.2rem; font-weight:700; color:#047857;">
                 סה"כ מחיר מדויק למנהל: {_format_currency(bd.get('total_exact_price'))}
             </div>
+            {manual_override_note}
         </div>
         """
     elif lead.get("quoted_price") is not None:

@@ -250,6 +250,7 @@ def save_lead(
     cursor = conn.cursor()
 
     existing_id = None
+    deduplicated = False
     if session_id:
         cursor.execute(
             "SELECT id_lead FROM leads WHERE session_id = ? ORDER BY id_lead DESC LIMIT 1",
@@ -258,6 +259,25 @@ def save_lead(
         row = cursor.fetchone()
         if row:
             existing_id = int(row[0])
+
+    if existing_id is None:
+        raw_phone = str(client_phone or lead_input.get("client_phone") or "")
+        phone_digits = "".join(ch for ch in raw_phone if ch.isdigit())
+        event_date_val = str(lead_input.get("event_date") or "").strip()
+        if len(phone_digits) >= 7 and event_date_val:
+            cursor.execute(
+                """
+                SELECT id_lead FROM leads
+                WHERE event_date = ?
+                  AND REPLACE(REPLACE(REPLACE(COALESCE(client_phone, ''), '-', ''), ' ', ''), '+', '') = ?
+                ORDER BY id_lead DESC LIMIT 1
+                """,
+                (event_date_val, phone_digits),
+            )
+            dup_row = cursor.fetchone()
+            if dup_row:
+                existing_id = int(dup_row[0])
+                deduplicated = True
 
     if existing_id is not None:
         cursor.execute(
@@ -291,7 +311,10 @@ def save_lead(
 
     conn.commit()
     conn.close()
-    return {"saved": True, "lead_id": lead_id}
+    result: dict[str, Any] = {"saved": True, "lead_id": lead_id}
+    if deduplicated:
+        result["deduplicated"] = True
+    return result
 
 
 def _row_to_lead_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -868,6 +891,43 @@ def update_lead_details(
     init_db(db_path)
     conn = sqlite3.connect(get_db_path(db_path))
     cursor = conn.cursor()
+
+    cursor.execute(
+        "SELECT quoted_price, price_breakdown FROM leads WHERE id_lead = ?",
+        (int(lead_id),),
+    )
+    existing_row = cursor.fetchone()
+    if existing_row is None:
+        conn.close()
+        return False
+
+    old_quoted_price, old_breakdown_raw = existing_row
+    new_quoted_val = float(quoted_price) if quoted_price is not None else None
+    new_breakdown_raw = old_breakdown_raw
+
+    price_changed = (
+        (old_quoted_price is None) != (new_quoted_val is None)
+        or (
+            old_quoted_price is not None
+            and new_quoted_val is not None
+            and round(float(old_quoted_price), 2) != round(new_quoted_val, 2)
+        )
+    )
+    if price_changed:
+        if new_quoted_val is None:
+            new_breakdown_raw = None
+        elif old_breakdown_raw:
+            try:
+                parsed_bd = json.loads(old_breakdown_raw)
+                if isinstance(parsed_bd, dict):
+                    parsed_bd["total_exact_price"] = round(new_quoted_val, 2)
+                    parsed_bd["manual_override"] = True
+                    new_breakdown_raw = json.dumps(parsed_bd, ensure_ascii=False)
+                else:
+                    new_breakdown_raw = None
+            except json.JSONDecodeError:
+                new_breakdown_raw = None
+
     cursor.execute(
         """
         UPDATE leads SET
@@ -884,6 +944,7 @@ def update_lead_details(
             min_price = ?,
             max_price = ?,
             quoted_price = ?,
+            price_breakdown = ?,
             conversation_summary = ?,
             updated_at = ?
         WHERE id_lead = ?
@@ -901,7 +962,8 @@ def update_lead_details(
             (requested_instruments or "").strip(),
             float(min_price) if min_price is not None else None,
             float(max_price) if max_price is not None else None,
-            float(quoted_price) if quoted_price is not None else None,
+            new_quoted_val,
+            new_breakdown_raw,
             (conversation_summary or "").strip(),
             _utc_now_iso(),
             int(lead_id),
