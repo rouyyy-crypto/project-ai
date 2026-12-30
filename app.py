@@ -32,6 +32,7 @@ from logic.database import (
     delete_lead,
     delete_musician,
     delete_venue,
+    get_booked_date_conflict,
     get_lead_by_id,
     get_lead_statistics,
     get_leads,
@@ -1782,9 +1783,21 @@ def on_change_lead_status(
     new_status: str,
     status_filter: str,
 ):
-    """Persist manager decision (closed/cancelled/ready/in_progress) and refresh dashboard."""
+    """Persist manager decision (closed/cancelled/ready/in_progress) and warn on calendar conflicts."""
     if lead_id:
-        update_lead_status(int(lead_id), new_status)
+        lid = int(lead_id)
+        if new_status == STATUS_CLOSED:
+            lead = get_lead_by_id(lid)
+            event_date = (lead.get("event_date") or "").strip() if lead else ""
+            if event_date:
+                conflict = get_booked_date_conflict(event_date, exclude_lead_id=lid)
+                if conflict is not None:
+                    desc = (conflict.get("description") or "ללא תיאור").strip()
+                    gr.Warning(
+                        f"⚠️ שים לב! התאריך {event_date} כבר תפוס ביומן ({desc}). "
+                        f"הליד סומן כסגור, אך לא נרשם שוב ביומן למניעת כפילות."
+                    )
+        update_lead_status(lid, new_status)
     return refresh_dashboard(status_filter, selected_lead_id=lead_id)
 
 
@@ -2621,6 +2634,10 @@ def create_app() -> gr.Blocks:
             fn=on_save_lead_details,
             inputs=[lead_selector, status_filter, *edit_lead_outputs],
             outputs=[*dashboard_outputs, edit_lead_msg],
+        ).then(
+            fn=_booked_dates_rows,
+            inputs=[],
+            outputs=[booked_table],
         )
         for status_btn, target_status in (
             (btn_close_deal, STATUS_CLOSED),
@@ -2632,12 +2649,20 @@ def create_app() -> gr.Blocks:
                 fn=lambda lid, flt, st=target_status: on_change_lead_status(lid, st, flt),
                 inputs=[lead_selector, status_filter],
                 outputs=dashboard_outputs,
+            ).then(
+                fn=_booked_dates_rows,
+                inputs=[],
+                outputs=[booked_table],
             )
 
         btn_delete_deal.click(
             fn=on_delete_lead,
             inputs=[lead_selector, status_filter],
             outputs=dashboard_outputs,
+        ).then(
+            fn=_booked_dates_rows,
+            inputs=[],
+            outputs=[booked_table],
         )
 
         btn_add_musician.click(

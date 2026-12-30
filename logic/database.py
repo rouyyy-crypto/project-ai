@@ -409,6 +409,40 @@ def _build_closed_booking_description(lead_id: int, row: sqlite3.Row) -> str:
     return " | ".join(parts)
 
 
+def get_booked_date_conflict(
+    event_date: str,
+    *,
+    exclude_lead_id: int | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Return an existing booked_dates row for event_date if held by another booking/lead."""
+    cleaned = (event_date or "").strip()
+    if not cleaned:
+        return None
+    init_db(db_path)
+    conn = sqlite3.connect(get_db_path(db_path))
+    conn.row_factory = sqlite3.Row
+    cursor = conn.cursor()
+    if exclude_lead_id is not None:
+        cursor.execute(
+            """
+            SELECT id_booked, event_date, description
+            FROM booked_dates
+            WHERE event_date = ? AND COALESCE(description, '') NOT LIKE ?
+            LIMIT 1
+            """,
+            (cleaned, f"%[lead:#{int(exclude_lead_id)}]%"),
+        )
+    else:
+        cursor.execute(
+            "SELECT id_booked, event_date, description FROM booked_dates WHERE event_date = ? LIMIT 1",
+            (cleaned,),
+        )
+    row = cursor.fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
 def update_lead_status(
     lead_id: int,
     new_status: str,
@@ -448,9 +482,20 @@ def update_lead_status(
     if canonical == STATUS_CLOSED and event_date:
         desc = _build_closed_booking_description(int(lead_id), lead_row)
         cursor.execute(
-            "INSERT OR IGNORE INTO booked_dates (event_date, description) VALUES (?, ?)",
-            (event_date, desc),
+            "SELECT id_booked, event_date FROM booked_dates WHERE description LIKE ? LIMIT 1",
+            (lead_tag,),
         )
+        own_booking = cursor.fetchone()
+        if own_booking is not None:
+            cursor.execute(
+                "UPDATE booked_dates SET event_date = ?, description = ? WHERE id_booked = ?",
+                (event_date, desc, int(own_booking["id_booked"])),
+            )
+        else:
+            cursor.execute(
+                "INSERT OR IGNORE INTO booked_dates (event_date, description) VALUES (?, ?)",
+                (event_date, desc),
+            )
     elif prev_status == STATUS_CLOSED and canonical != STATUS_CLOSED:
         cursor.execute(
             "DELETE FROM booked_dates WHERE description LIKE ?",
@@ -890,10 +935,11 @@ def update_lead_details(
 
     init_db(db_path)
     conn = sqlite3.connect(get_db_path(db_path))
+    conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
     cursor.execute(
-        "SELECT quoted_price, price_breakdown FROM leads WHERE id_lead = ?",
+        "SELECT status, event_date, quoted_price, price_breakdown FROM leads WHERE id_lead = ?",
         (int(lead_id),),
     )
     existing_row = cursor.fetchone()
@@ -901,9 +947,28 @@ def update_lead_details(
         conn.close()
         return False
 
-    old_quoted_price, old_breakdown_raw = existing_row
+    lead_status = normalize_status(existing_row["status"])
+    old_quoted_price = existing_row["quoted_price"]
+    old_breakdown_raw = existing_row["price_breakdown"]
     new_quoted_val = float(quoted_price) if quoted_price is not None else None
     new_breakdown_raw = old_breakdown_raw
+
+    if lead_status == STATUS_CLOSED and cleaned_date:
+        cursor.execute(
+            """
+            SELECT description FROM booked_dates
+            WHERE event_date = ? AND COALESCE(description, '') NOT LIKE ?
+            LIMIT 1
+            """,
+            (cleaned_date, f"%[lead:#{int(lead_id)}]%"),
+        )
+        conflict = cursor.fetchone()
+        if conflict is not None:
+            conflict_desc = (conflict["description"] or "ללא תיאור").strip()
+            conn.close()
+            raise ValueError(
+                f"התאריך {cleaned_date} כבר תפוס ביומן ({conflict_desc}). שחררו את התאריך או בחרו תאריך אחר."
+            )
 
     price_changed = (
         (old_quoted_price is None) != (new_quoted_val is None)
@@ -970,18 +1035,41 @@ def update_lead_details(
         ),
     )
     changed = cursor.rowcount > 0
+
+    if changed and lead_status == STATUS_CLOSED:
+        lead_tag = f"%[lead:#{int(lead_id)}]%"
+        cursor.execute("DELETE FROM booked_dates WHERE description LIKE ?", (lead_tag,))
+        if cleaned_date:
+            cursor.execute(
+                """
+                SELECT client_name, client_phone, event_date, event_type, venue_name, guests_count, band_size
+                FROM leads WHERE id_lead = ?
+                """,
+                (int(lead_id),),
+            )
+            updated_row = cursor.fetchone()
+            if updated_row is not None:
+                desc = _build_closed_booking_description(int(lead_id), updated_row)
+                cursor.execute(
+                    "INSERT OR IGNORE INTO booked_dates (event_date, description) VALUES (?, ?)",
+                    (cleaned_date, desc),
+                )
+
     conn.commit()
     conn.close()
     return changed
 
 
 def delete_lead(lead_id: int, db_path: str | Path | None = None) -> bool:
-    """Delete a lead record by id_lead."""
+    """Delete a lead record by id_lead and release any booked_dates entry tagged with it."""
     init_db(db_path)
     conn = sqlite3.connect(get_db_path(db_path))
     cursor = conn.cursor()
+    lead_tag = f"%[lead:#{int(lead_id)}]%"
     cursor.execute("DELETE FROM leads WHERE id_lead = ?", (int(lead_id),))
     changed = cursor.rowcount > 0
+    if changed:
+        cursor.execute("DELETE FROM booked_dates WHERE description LIKE ?", (lead_tag,))
     conn.commit()
     conn.close()
     return changed
