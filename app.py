@@ -1608,11 +1608,25 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
 
     header = f"שיחה #{lead['id_lead']} — {lead.get('client_name') or 'לקוח'} ({lead.get('status')})"
 
-    summary_text = lead.get("conversation_summary") or (
-        f"סוג אירוע: {lead.get('event_type') or '—'} | "
-        f"תאריך: {lead.get('event_date') or '—'} | "
-        f"מיקום/אולם: {lead.get('venue_name') or '—'} | "
-        f"כלים מבוקשים: {lead.get('requested_instruments') or '—'}"
+    event_sound_label = "כולל הגברה וסאונד" if lead.get("sound_required", 1) else "ללא הגברה"
+    guests_val = lead.get("guests_count")
+    band_size_val = lead.get("band_size")
+    event_details_parts = [
+        f"<strong>סוג אירוע:</strong> {html.escape(str(lead.get('event_type') or '—'))}",
+        f"<strong>תאריך:</strong> {html.escape(str(lead.get('event_date') or '—'))}",
+        f"<strong>מיקום/אולם:</strong> {html.escape(str(lead.get('venue_name') or '—'))}",
+        f"<strong>אורחים:</strong> {html.escape(str(guests_val) if guests_val is not None else '—')}",
+        f"<strong>גודל הרכב:</strong> {html.escape(str(band_size_val) if band_size_val is not None else '—')}",
+        f"<strong>סגנון:</strong> {html.escape(str(lead.get('musical_style') or '—'))}",
+        f"<strong>הגברה:</strong> {html.escape(event_sound_label)}",
+        f"<strong>כלים מבוקשים:</strong> {html.escape(str(lead.get('requested_instruments') or '—'))}",
+    ]
+    event_details_html = " &nbsp;|&nbsp; ".join(event_details_parts)
+    summary_text = (lead.get("conversation_summary") or "").strip()
+    summary_block_html = (
+        f"<div style=\"margin-top:8px;\"><strong>סיכום השיחה:</strong> {html.escape(summary_text)}</div>"
+        if summary_text
+        else "<div style=\"margin-top:8px; color:#64748b;\"><strong>סיכום השיחה:</strong> טרם נכתב סיכום.</div>"
     )
     disq_html = ""
     if lead.get("disqualification_reason"):
@@ -1630,7 +1644,8 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
              <strong>טלפון:</strong> {html.escape(str(lead.get('client_phone') or '—'))} &nbsp;|&nbsp;
              <strong>סטטוס:</strong> {html.escape(str(lead.get('status') or '—'))} &nbsp;|&nbsp;
              <strong>שלב בשיחה:</strong> {html.escape(str(stage_text))}</div>
-        <div style="margin-top:8px;"><strong>סיכום השיחה:</strong> {html.escape(summary_text)}</div>
+        <div style="margin-top:8px;">{event_details_html}</div>
+        {summary_block_html}
         {disq_html}
         <div style="margin-top:10px; font-weight:600;">תמלול השיחה:</div>
         <div class="transcript-box">{html.escape(str(transcript_raw))}</div>
@@ -1665,6 +1680,16 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
     # Manager exact breakdown
     bd = lead.get("breakdown_dict") or {}
     if bd:
+        extra_breakdown_items = []
+        if "dj_addon_cost" in bd or bd.get("dj_addon_cost"):
+            extra_breakdown_items.append(
+                f"<li>תוספת DJ: <strong>{_format_currency(bd.get('dj_addon_cost', 0))}</strong></li>"
+            )
+        if "soundman_overtime_cost" in bd or bd.get("soundman_overtime_cost"):
+            extra_breakdown_items.append(
+                f"<li>שעות נוספות סאונדמן: <strong>{_format_currency(bd.get('soundman_overtime_cost', 0))}</strong></li>"
+            )
+        extra_breakdown_html = "".join(extra_breakdown_items)
         manager_exact_html = f"""
         <div class="quote-exact-box">
             <strong>הצעת מחיר מדויקת למנהל (פירוט דטרמיניסטי):</strong>
@@ -1674,6 +1699,7 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
                 <li>תוספת נסיעות: <strong>{_format_currency(bd.get('travel_surcharge'))}</strong></li>
                 <li>הגברה וסאונדמן: <strong>{_format_currency(bd.get('sound_equipment_cost'))}</strong></li>
                 <li>התאמת עונה: <strong>{_format_currency(bd.get('seasonal_adjustment'))}</strong></li>
+                {extra_breakdown_html}
             </ul>
             <div style="margin-top:8px; font-size:1.2rem; font-weight:700; color:#047857;">
                 סה"כ מחיר מדויק למנהל: {_format_currency(bd.get('total_exact_price'))}
@@ -1969,6 +1995,16 @@ def on_save_pricing_config(
         return "✅ הגדרות המחירון נשמרו ב-rules_config.json."
     except Exception as exc:
         return f"❌ שגיאה בשמירת המחירון: {exc}"
+
+
+def refresh_management_panels():
+    """Reload musicians, venues, booked dates tables and all pricing inputs from DB/config."""
+    return (
+        _musicians_rows(),
+        _venues_rows(),
+        _booked_dates_rows(),
+        *_pricing_values_tuple(),
+    )
 
 
 def create_app() -> gr.Blocks:
@@ -2331,6 +2367,24 @@ def create_app() -> gr.Blocks:
             e_conversation_summary,
         ]
 
+        management_outputs = [
+            musicians_table,
+            venues_table,
+            booked_table,
+            p_base,
+            p_mgmt,
+            p_sound,
+            p_t1,
+            p_t2,
+            p_t3,
+            p_min_off,
+            p_max_off,
+            p_chuppah,
+            p_chuppah_ded,
+            p_dj,
+            p_soundman_ot,
+        ]
+
         demo.load(
             fn=lambda: refresh_dashboard("הכל"),
             inputs=[],
@@ -2339,6 +2393,10 @@ def create_app() -> gr.Blocks:
             fn=_load_lead_edit_fields,
             inputs=[lead_selector],
             outputs=edit_lead_outputs,
+        ).then(
+            fn=refresh_management_panels,
+            inputs=[],
+            outputs=management_outputs,
         )
         refresh_btn.click(
             fn=refresh_dashboard,
@@ -2348,6 +2406,10 @@ def create_app() -> gr.Blocks:
             fn=_load_lead_edit_fields,
             inputs=[lead_selector],
             outputs=edit_lead_outputs,
+        ).then(
+            fn=refresh_management_panels,
+            inputs=[],
+            outputs=management_outputs,
         )
         status_filter.change(
             fn=lambda flt: refresh_dashboard(flt, None),
