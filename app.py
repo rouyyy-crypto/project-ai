@@ -649,83 +649,6 @@ def _load_rules_config() -> dict[str, Any]:
     return {}
 
 
-def _mock_calculate_quote(
-    date: str,
-    location: str,
-    guests_count: int,
-    musical_style: str,
-    band_size: int,
-    sound_required: bool,
-) -> dict[str, Any]:
-    """Fallback deterministic quote aligned with logic/rules_config.json and venues DB."""
-    from datetime import datetime
-
-    cfg = _load_rules_config().get("pricing", {})
-    base_rate = float(cfg.get("base_rate_per_musician", 1200.0))
-    management_fee = float(cfg.get("management_fee", 2100.0))
-    sound_total_fee = float(cfg.get("sound_total_fee", 3000.0))
-    travel_tiers = cfg.get("travel_tiers", {})
-    seasonal_cfg = cfg.get("seasonal_adjustments", {})
-    min_offset = float(cfg.get("customer_range_min_offset", 700.0))
-    max_offset = float(cfg.get("customer_range_max_offset", 500.0))
-
-    base_musicians_cost = float(band_size) * base_rate
-    tier_map = {
-        1: float(travel_tiers.get("tier_1_local", 0.0)),
-        2: float(travel_tiers.get("tier_2_central", 800.0)),
-        3: float(travel_tiers.get("tier_3_remote", 1600.0)),
-    }
-
-    cleaned_loc = (location or "").strip()
-    lowered_loc = cleaned_loc.lower()
-    travel_surcharge: float | None = None
-    for venue in get_venues(limit=100):
-        v_name = (venue.get("venue_name") or "").strip()
-        v_addr = (venue.get("address") or "").strip()
-        if cleaned_loc and (
-            cleaned_loc == v_name
-            or cleaned_loc == v_addr
-            or (len(cleaned_loc) >= 2 and (v_name in cleaned_loc or cleaned_loc in v_name or v_addr in cleaned_loc or cleaned_loc in v_addr))
-        ):
-            travel_surcharge = tier_map.get(int(venue["distance_category"]), 0.0)
-            break
-    if travel_surcharge is None:
-        if any(k in lowered_loc for k in ("ירושלים", "jerusalem")):
-            travel_surcharge = tier_map[1]
-        else:
-            travel_surcharge = 0.0
-
-    sound_equipment_cost = sound_total_fee if sound_required else 0.0
-    subtotal = base_musicians_cost + management_fee + travel_surcharge + sound_equipment_cost
-
-    multiplier = float(seasonal_cfg.get("standard_multiplier", 1.0))
-    try:
-        month = datetime.strptime(date.strip(), "%Y-%m-%d").month
-        if month in set(seasonal_cfg.get("peak_months", [3, 4, 8, 9])):
-            multiplier = float(seasonal_cfg.get("peak_multiplier", 1.05))
-        elif month in set(seasonal_cfg.get("winter_months", [11, 12, 1, 2])):
-            multiplier = float(seasonal_cfg.get("winter_discount_multiplier", 0.90))
-    except (ValueError, TypeError):
-        pass
-
-    seasonal_adjustment = round(subtotal * (multiplier - 1.0), 2)
-    total_exact_price = round(subtotal + seasonal_adjustment, 2)
-    return {
-        "customer_price_range": {
-            "min_price": round(max(0.0, total_exact_price - min_offset), 2),
-            "max_price": round(total_exact_price + max_offset, 2),
-        },
-        "manager_exact_breakdown": {
-            "base_musicians_cost": round(base_musicians_cost, 2),
-            "management_fee": round(management_fee, 2),
-            "travel_surcharge": round(travel_surcharge, 2),
-            "sound_equipment_cost": round(sound_equipment_cost, 2),
-            "seasonal_adjustment": seasonal_adjustment,
-            "total_exact_price": total_exact_price,
-        },
-    }
-
-
 def _compute_quote(
     date: str,
     location: str,
@@ -734,15 +657,10 @@ def _compute_quote(
     band_size: int,
     sound_required: bool,
 ) -> dict[str, Any]:
-    """Delegate to logic.pricing_calc when implemented, otherwise use DESIGN.md mock fallback."""
-    try:
-        from logic.pricing_calc import calculate_quote
+    """Delegate directly to logic.pricing_calc.calculate_quote (single source of truth)."""
+    from logic.pricing_calc import calculate_quote
 
-        return calculate_quote(date, location, guests_count, musical_style, band_size, sound_required)
-    except (ImportError, NotImplementedError):
-        return _mock_calculate_quote(
-            date, location, guests_count, musical_style, band_size, sound_required
-        )
+    return calculate_quote(date, location, guests_count, musical_style, band_size, sound_required)
 
 
 def _parse_and_normalize_date(text: str) -> str | None:
@@ -1910,9 +1828,32 @@ def _booked_dates_rows() -> list[list[Any]]:
     ]
 
 
-def _pricing_values_tuple() -> tuple[float, ...]:
+def _format_months_csv(months: Any, fallback: list[int]) -> str:
+    raw = months if isinstance(months, list) else fallback
+    return ", ".join(str(int(m)) for m in raw)
+
+
+def _parse_months_csv(raw_text: str | None) -> list[int]:
+    """Parse a comma-separated list of month numbers (1-12)."""
+    text = (raw_text or "").strip()
+    if not text:
+        return []
+    result: list[int] = []
+    for part in text.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        val = int(cleaned)
+        if val < 1 or val > 12:
+            raise ValueError(f"חודש לא תקין: {val}. יש להזין מספרים בין 1 ל-12.")
+        result.append(val)
+    return sorted(set(result))
+
+
+def _pricing_values_tuple() -> tuple[Any, ...]:
     cfg = load_pricing_config()
     tiers = cfg.get("travel_tiers") or {}
+    seasonal = cfg.get("seasonal_adjustments") or {}
     return (
         float(cfg.get("base_rate_per_musician", 1200.0)),
         float(cfg.get("management_fee", 2100.0)),
@@ -1926,6 +1867,12 @@ def _pricing_values_tuple() -> tuple[float, ...]:
         float(cfg.get("chuppah_only_musician_deduction", 900.0)),
         float(cfg.get("dj_addon_fee", 2000.0)),
         float(cfg.get("soundman_overtime_per_half_hour", 300.0)),
+        float(seasonal.get("peak_multiplier", 1.05)),
+        float(seasonal.get("winter_discount_multiplier", 0.90)),
+        float(seasonal.get("standard_multiplier", 1.00)),
+        _format_months_csv(seasonal.get("peak_months"), [3, 4, 8, 9]),
+        _format_months_csv(seasonal.get("winter_months"), [11, 12, 1, 2]),
+        _format_months_csv(seasonal.get("standard_months"), [5, 6, 7, 10]),
     )
 
 
@@ -1998,6 +1945,12 @@ def on_save_pricing_config(
     chuppah_deduction: float,
     dj_addon: float,
     soundman_overtime: float,
+    peak_mult: float,
+    winter_mult: float,
+    standard_mult: float,
+    peak_months_str: str,
+    winter_months_str: str,
+    standard_months_str: str,
 ):
     try:
         save_pricing_config(
@@ -2013,6 +1966,12 @@ def on_save_pricing_config(
             chuppah_only_musician_deduction=chuppah_deduction,
             dj_addon_fee=dj_addon,
             soundman_overtime_per_half_hour=soundman_overtime,
+            peak_multiplier=peak_mult,
+            winter_discount_multiplier=winter_mult,
+            standard_multiplier=standard_mult,
+            peak_months=_parse_months_csv(peak_months_str),
+            winter_months=_parse_months_csv(winter_months_str),
+            standard_months=_parse_months_csv(standard_months_str),
         )
         return "✅ הגדרות המחירון נשמרו ב-rules_config.json."
     except Exception as exc:
@@ -2054,7 +2013,7 @@ def _empty_edit_fields_tuple():
 
 
 def _empty_management_tuple():
-    return [], [], [], *(None,) * 12
+    return [], [], [], *(None,) * 15, "", "", ""
 
 
 def on_manager_login(password: str | None, status_filter: str):
@@ -2476,6 +2435,14 @@ def create_app() -> gr.Blocks:
                             p_chuppah_ded = gr.Number(label="קיזוז נגן בחבילת חופה (₪)", value=init_pricing[9])
                             p_dj = gr.Number(label="תוספת DJ (₪)", value=init_pricing[10])
                             p_soundman_ot = gr.Number(label="תוספת סאונדמן לחצי שעה (₪)", value=init_pricing[11])
+                        with gr.Row():
+                            p_peak_mult = gr.Number(label="מקדם שיא עונה", value=init_pricing[12], step=0.01)
+                            p_winter_mult = gr.Number(label="מקדם הנחת חורף", value=init_pricing[13], step=0.01)
+                            p_std_mult = gr.Number(label="מקדם עונה רגילה", value=init_pricing[14], step=0.01)
+                        with gr.Row():
+                            p_peak_months = gr.Textbox(label="חודשי שיא (מופרד בפסיקים)", value=init_pricing[15], placeholder="3, 4, 8, 9")
+                            p_winter_months = gr.Textbox(label="חודשי חורף (מופרד בפסיקים)", value=init_pricing[16], placeholder="11, 12, 1, 2")
+                            p_std_months = gr.Textbox(label="חודשי עונה רגילה (מופרד בפסיקים)", value=init_pricing[17], placeholder="5, 6, 7, 10")
                         btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
                         pricing_msg = gr.Markdown()
 
@@ -2522,6 +2489,12 @@ def create_app() -> gr.Blocks:
             p_chuppah_ded,
             p_dj,
             p_soundman_ot,
+            p_peak_mult,
+            p_winter_mult,
+            p_std_mult,
+            p_peak_months,
+            p_winter_months,
+            p_std_months,
         ]
 
         auth_all_outputs = [
@@ -2715,6 +2688,12 @@ def create_app() -> gr.Blocks:
                 p_chuppah_ded,
                 p_dj,
                 p_soundman_ot,
+                p_peak_mult,
+                p_winter_mult,
+                p_std_mult,
+                p_peak_months,
+                p_winter_months,
+                p_std_months,
             ],
             outputs=[pricing_msg],
         )

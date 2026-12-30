@@ -1273,9 +1273,15 @@ def save_pricing_config(
     chuppah_only_musician_deduction: float | None = None,
     dj_addon_fee: float | None = None,
     soundman_overtime_per_half_hour: float | None = None,
+    peak_multiplier: float | None = None,
+    winter_discount_multiplier: float | None = None,
+    standard_multiplier: float | None = None,
+    peak_months: list[int] | None = None,
+    winter_months: list[int] | None = None,
+    standard_months: list[int] | None = None,
     config_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Update pricing parameters in rules_config.json while preserving thresholds and seasonal rules."""
+    """Update pricing parameters in rules_config.json while preserving thresholds."""
     path = Path(config_path) if config_path else _rules_config_path()
     data = json.loads(path.read_text(encoding="utf-8"))
     pricing = dict(data.get("pricing") or {})
@@ -1297,6 +1303,27 @@ def save_pricing_config(
         pricing["dj_addon_fee"] = float(dj_addon_fee)
     if soundman_overtime_per_half_hour is not None:
         pricing["soundman_overtime_per_half_hour"] = float(soundman_overtime_per_half_hour)
+
+    seasonal = dict(pricing.get("seasonal_adjustments") or {})
+    if peak_multiplier is not None:
+        seasonal["peak_multiplier"] = float(peak_multiplier)
+    if winter_discount_multiplier is not None:
+        seasonal["winter_discount_multiplier"] = float(winter_discount_multiplier)
+    if standard_multiplier is not None:
+        seasonal["standard_multiplier"] = float(standard_multiplier)
+    for key, months_val in (
+        ("peak_months", peak_months),
+        ("winter_months", winter_months),
+        ("standard_months", standard_months),
+    ):
+        if months_val is not None:
+            cleaned_months = sorted({int(m) for m in months_val})
+            if any(m < 1 or m > 12 for m in cleaned_months):
+                raise ValueError(f"חודשים לא תקינים עבור {key}: יש להזין מספרים בין 1 ל-12.")
+            seasonal[key] = cleaned_months
+    if seasonal:
+        pricing["seasonal_adjustments"] = seasonal
+
     data["pricing"] = pricing
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return pricing
