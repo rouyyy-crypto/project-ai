@@ -8,6 +8,7 @@ Routes:
 
 from __future__ import annotations
 
+import hmac
 import html
 import json
 import os
@@ -1997,6 +1998,88 @@ def on_save_pricing_config(
         return f"❌ שגיאה בשמירת המחירון: {exc}"
 
 
+def _get_manager_password() -> str:
+    """Read MANAGER_PASSWORD from environment or project-root .env file."""
+    try:
+        from agents.orchestrator import _load_dotenv_if_present
+
+        _load_dotenv_if_present()
+    except ImportError:
+        pass
+    return (os.getenv("MANAGER_PASSWORD") or "").strip()
+
+
+def _verify_manager_password(password: str | None) -> tuple[bool, str]:
+    """Constant-time check against MANAGER_PASSWORD; fails closed if not configured."""
+    expected = _get_manager_password()
+    if not expected:
+        return False, "⚠️ סיסמת מנהל לא הוגדרה (`MANAGER_PASSWORD` בקובץ `.env`). הדאשבורד נעול מטעמי אבטחה."
+    provided = (password or "").strip()
+    if not provided:
+        return False, "❌ יש להזין סיסמת מנהל."
+    if hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        return True, ""
+    return False, "❌ סיסמה שגויה. נסו שוב."
+
+
+def _empty_dashboard_tuple():
+    """Return blank dashboard outputs so locked sessions never receive CRM data."""
+    empty_html = ""
+    return empty_html, [], gr.update(choices=[], value=None), "", empty_html, empty_html, empty_html
+
+
+def _empty_edit_fields_tuple():
+    return "", "", "", "", "", None, None, "", True, "", None, None, None, ""
+
+
+def _empty_management_tuple():
+    return [], [], [], *(None,) * 12
+
+
+def on_manager_login(password: str | None, status_filter: str):
+    """Authenticate manager session; reveal and populate dashboard only on success."""
+    ok, err_msg = _verify_manager_password(password)
+    if not ok:
+        return (
+            False,
+            gr.update(visible=True),
+            gr.update(visible=False),
+            "",
+            err_msg,
+            *_empty_dashboard_tuple(),
+            *_empty_edit_fields_tuple(),
+            *_empty_management_tuple(),
+        )
+    dash = refresh_dashboard(status_filter)
+    chosen_id = dash[2].get("value") if isinstance(dash[2], dict) else None
+    edit_vals = _load_lead_edit_fields(chosen_id)
+    mgmt_vals = refresh_management_panels()
+    return (
+        True,
+        gr.update(visible=False),
+        gr.update(visible=True),
+        "",
+        "",
+        *dash,
+        *edit_vals,
+        *mgmt_vals,
+    )
+
+
+def on_manager_logout():
+    """Lock the manager session and wipe all sensitive CRM/DB data from the UI."""
+    return (
+        False,
+        gr.update(visible=True),
+        gr.update(visible=False),
+        "",
+        "🔒 התנתקת מהדאשבורד.",
+        *_empty_dashboard_tuple(),
+        *_empty_edit_fields_tuple(),
+        *_empty_management_tuple(),
+    )
+
+
 def refresh_management_panels():
     """Reload musicians, venues, booked dates tables and all pricing inputs from DB/config."""
     return (
@@ -2162,8 +2245,37 @@ def create_app() -> gr.Blocks:
     # Route 2: Band Manager CRM Dashboard (`/manager`) — hidden from customer navbar
     with demo.route("דאשבורד מנהל", "/manager", show_in_navbar=False):
         gr.Navbar(visible=False)
+        manager_auth_state = gr.State(False)
 
-        with gr.Column(elem_classes=["mgr-page"]):
+        with gr.Column(visible=True, elem_classes=["mgr-page"]) as mgr_login_box:
+            gr.HTML(
+                """
+                <div class="mgr-header">
+                    <div class="mgr-icon-badge" aria-hidden="true">🔐</div>
+                    <div class="mgr-title-center">
+                        <h2>כניסה ללוח בקרה למנהל הלהקה</h2>
+                        <div class="mgr-subtitle">
+                            הגישה לאזור הניהול, נתוני הלקוחות והתמחור מוגנת בסיסמה
+                        </div>
+                    </div>
+                    <div class="mgr-link-pill">
+                        קישור ישיר ללקוחות: <a href="/" target="_blank">/ (פתיחת צ'אט לקוח)</a>
+                    </div>
+                </div>
+                """,
+                elem_classes=["mgr-header-wrap"],
+            )
+            with gr.Row():
+                mgr_password_box = gr.Textbox(
+                    label="סיסמת מנהל",
+                    type="password",
+                    placeholder="הזינו סיסמת מנהל...",
+                    scale=3,
+                )
+                mgr_login_btn = gr.Button("כניסה לדאשבורד", variant="primary", scale=1)
+            mgr_login_msg = gr.Markdown()
+
+        with gr.Column(visible=False, elem_classes=["mgr-page"]) as mgr_dashboard_box:
             gr.HTML(
                 """
                 <div class="mgr-header">
@@ -2197,6 +2309,12 @@ def create_app() -> gr.Blocks:
                     variant="secondary",
                     scale=0,
                     elem_classes=["mgr-refresh-btn"],
+                )
+                mgr_logout_btn = gr.Button(
+                    "🔒 התנתק",
+                    variant="secondary",
+                    scale=0,
+                    min_width=110,
                 )
 
             leads_table = gr.Dataframe(
@@ -2269,7 +2387,7 @@ def create_app() -> gr.Blocks:
                             headers=["מזהה", "שם", "כלי", "תעריף (₪)", "סטטוס", "טלפון", "כתובת"],
                             datatype=["number", "str", "str", "number", "str", "str", "str"],
                             interactive=False,
-                            value=_musicians_rows,
+                            value=[],
                         )
                         with gr.Row():
                             m_name = gr.Textbox(label="שם נגן")
@@ -2291,7 +2409,7 @@ def create_app() -> gr.Blocks:
                             headers=["מזהה", "שם אולם", "כתובת/עיר", "קטגוריית מרחק (1-3)", "הערות"],
                             datatype=["number", "str", "str", "number", "str"],
                             interactive=False,
-                            value=_venues_rows,
+                            value=[],
                         )
                         with gr.Row():
                             v_name = gr.Textbox(label="שם אולם")
@@ -2309,7 +2427,7 @@ def create_app() -> gr.Blocks:
                             headers=["מזהה", "תאריך (YYYY-MM-DD)", "תיאור"],
                             datatype=["number", "str", "str"],
                             interactive=False,
-                            value=_booked_dates_rows,
+                            value=[],
                         )
                         with gr.Row():
                             b_date = gr.Textbox(label="תאריך תפוס (YYYY-MM-DD)", placeholder="2027-08-12")
@@ -2385,39 +2503,81 @@ def create_app() -> gr.Blocks:
             p_soundman_ot,
         ]
 
-        demo.load(
-            fn=lambda: refresh_dashboard("הכל"),
+        auth_all_outputs = [
+            manager_auth_state,
+            mgr_login_box,
+            mgr_dashboard_box,
+            mgr_password_box,
+            mgr_login_msg,
+            *dashboard_outputs,
+            *edit_lead_outputs,
+            *management_outputs,
+        ]
+
+        mgr_login_btn.click(
+            fn=on_manager_login,
+            inputs=[mgr_password_box, status_filter],
+            outputs=auth_all_outputs,
+        )
+        mgr_password_box.submit(
+            fn=on_manager_login,
+            inputs=[mgr_password_box, status_filter],
+            outputs=auth_all_outputs,
+        )
+        mgr_logout_btn.click(
+            fn=on_manager_logout,
             inputs=[],
+            outputs=auth_all_outputs,
+        )
+
+        def _guarded_refresh(is_auth: bool, flt: str, sel_id: int | None):
+            if not is_auth:
+                return _empty_dashboard_tuple()
+            return refresh_dashboard(flt, selected_lead_id=sel_id)
+
+        def _guarded_edit_fields(is_auth: bool, sel_id: int | None):
+            if not is_auth:
+                return _empty_edit_fields_tuple()
+            return _load_lead_edit_fields(sel_id)
+
+        def _guarded_management_panels(is_auth: bool):
+            if not is_auth:
+                return _empty_management_tuple()
+            return refresh_management_panels()
+
+        demo.load(
+            fn=lambda is_auth: _guarded_refresh(is_auth, "הכל", None),
+            inputs=[manager_auth_state],
             outputs=dashboard_outputs,
         ).then(
-            fn=_load_lead_edit_fields,
-            inputs=[lead_selector],
+            fn=_guarded_edit_fields,
+            inputs=[manager_auth_state, lead_selector],
             outputs=edit_lead_outputs,
         ).then(
-            fn=refresh_management_panels,
-            inputs=[],
+            fn=_guarded_management_panels,
+            inputs=[manager_auth_state],
             outputs=management_outputs,
         )
         refresh_btn.click(
-            fn=refresh_dashboard,
-            inputs=[status_filter, lead_selector],
+            fn=_guarded_refresh,
+            inputs=[manager_auth_state, status_filter, lead_selector],
             outputs=dashboard_outputs,
         ).then(
-            fn=_load_lead_edit_fields,
-            inputs=[lead_selector],
+            fn=_guarded_edit_fields,
+            inputs=[manager_auth_state, lead_selector],
             outputs=edit_lead_outputs,
         ).then(
-            fn=refresh_management_panels,
-            inputs=[],
+            fn=_guarded_management_panels,
+            inputs=[manager_auth_state],
             outputs=management_outputs,
         )
         status_filter.change(
-            fn=lambda flt: refresh_dashboard(flt, None),
-            inputs=[status_filter],
+            fn=lambda is_auth, flt: _guarded_refresh(is_auth, flt, None),
+            inputs=[manager_auth_state, status_filter],
             outputs=dashboard_outputs,
         ).then(
-            fn=_load_lead_edit_fields,
-            inputs=[lead_selector],
+            fn=_guarded_edit_fields,
+            inputs=[manager_auth_state, lead_selector],
             outputs=edit_lead_outputs,
         )
         leads_table.select(
