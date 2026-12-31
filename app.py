@@ -50,6 +50,7 @@ from logic.database import (
     update_musician_rate,
     upsert_in_progress_lead,
 )
+from logic.locations import KNOWN_CITY_TIERS, normalize_location_text
 from logic.rules_engine import check_availability_and_rules
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
@@ -722,7 +723,7 @@ _COMMON_CITIES: tuple[str, ...] = (
 
 def _get_known_locations() -> list[str]:
     """Return known venue names and cities derived from the venues DB table + major cities."""
-    candidates: set[str] = set(_COMMON_CITIES)
+    candidates: set[str] = set(_COMMON_CITIES) | set(KNOWN_CITY_TIERS.keys())
     for venue in get_venues(limit=100):
         for field in ("venue_name", "address"):
             val = (venue.get(field) or "").strip()
@@ -796,8 +797,9 @@ def _extract_state_updates(text: str, state: dict[str, Any]) -> bool:
             changed = True
             break
 
+    normalized_loc_text = normalize_location_text(text)
     for loc in _get_known_locations():
-        if _match_location_in_text(text, loc) and state["location"] != loc:
+        if _match_location_in_text(normalized_loc_text, loc) and state["location"] != loc:
             state["location"] = loc
             changed = True
             break

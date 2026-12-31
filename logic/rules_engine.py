@@ -22,6 +22,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from logic.locations import is_blocked_location, resolve_location
+
 
 def _get_db_path(custom_path: str | None = None) -> Path:
     """Resolve database path relative to project root or use custom path."""
@@ -69,40 +71,13 @@ def _is_location_recognized(
     home_base_locations: list[str],
     db_path: str | None = None,
 ) -> bool:
-    """Return True if location matches a home base or a known venue/city in the venues table."""
+    """Return True if location matches a home base or a known venue/city."""
     cleaned = location.strip()
     lowered = cleaned.lower()
     if any(home.lower() in lowered for home in home_base_locations):
         return True
-
     resolved_db = _get_db_path(db_path)
-    if not resolved_db.exists():
-        return True
-
-    try:
-        conn = sqlite3.connect(resolved_db)
-        cursor = conn.cursor()
-        cursor.execute("SELECT venue_name, address FROM venues")
-        venues = cursor.fetchall()
-        conn.close()
-    except sqlite3.Error:
-        return True
-
-    if not venues:
-        return True
-
-    for venue_name, address in venues:
-        v_clean = (venue_name or "").strip()
-        a_clean = (address or "").strip()
-        if cleaned == v_clean or cleaned == a_clean:
-            return True
-        if len(cleaned) >= 2 and (
-            (v_clean and (v_clean in cleaned or cleaned in v_clean))
-            or (a_clean and (a_clean in cleaned or cleaned in a_clean))
-        ):
-            return True
-
-    return False
+    return resolve_location(cleaned, resolved_db).status == "resolved"
 
 
 def check_availability_and_rules(
@@ -168,8 +143,7 @@ def check_availability_and_rules(
 
     # 2. Location & geographic distance boundary checks (if provided)
     if location and location.strip():
-        loc_lower = location.strip().lower()
-        if any(blocked.lower() in loc_lower for blocked in blocked_locations):
+        if is_blocked_location(location, blocked_locations):
             return {
                 "is_valid": False,
                 "requires_manager_escalation": True,
@@ -178,15 +152,28 @@ def check_availability_and_rules(
                     "מול מנהל הלהקה — אין לסוכן הרשאה לתמחר אירועים באזורים אלו."
                 ),
             }
-        if not _is_location_recognized(location, home_base_locations, db_path=db_path):
-            return {
-                "is_valid": False,
-                "requires_manager_escalation": True,
-                "disqualification_reason": (
-                    f"המיקום '{location.strip()}' אינו מופיע ברשימת הערים והאולמות המוכרים במערכת — "
-                    "יש להעביר את הפנייה לטיפול ישיר של מנהל הלהקה."
-                ),
-            }
+        loc_lower = location.strip().lower()
+        if not any(home.lower() in loc_lower for home in home_base_locations):
+            loc_res = resolve_location(location, _get_db_path(db_path))
+            if loc_res.status == "ambiguous":
+                return {
+                    "is_valid": False,
+                    "is_ambiguous": True,
+                    "location_candidates": list(loc_res.candidates),
+                    "disqualification_reason": (
+                        f"המיקום '{location.strip()}' תואם ליותר מאולם אחד "
+                        f"({', '.join(loc_res.candidates)}). יש לברר מול הלקוח לאיזה אולם בדיוק הכוונה."
+                    ),
+                }
+            if loc_res.status != "resolved":
+                return {
+                    "is_valid": False,
+                    "requires_manager_escalation": True,
+                    "disqualification_reason": (
+                        f"המיקום '{location.strip()}' אינו מופיע ברשימת הערים והאולמות המוכרים במערכת — "
+                        "יש להעביר את הפנייה לטיפול ישיר של מנהל הלהקה."
+                    ),
+                }
 
     # 3. Minimum budget check (if provided)
     if budget is not None and float(budget) < min_budget:

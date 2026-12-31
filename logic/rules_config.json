@@ -3,6 +3,8 @@
   "thresholds": {
     "min_guests": 50,
     "max_guests": 1500,
+    "min_band_size": 5,
+    "chuppah_only_min_band_size": 3,
     "min_budget": 4000.0,
     "date_confirmation_days": 180,
     "supported_event_types": [
@@ -54,6 +56,7 @@
     "chuppah_only_musician_deduction": 900.0,
     "dj_addon_fee": 2000.0,
     "soundman_overtime_per_half_hour": 300.0,
+    "band_overtime_per_half_hour": 100.0,
     "travel_tiers": {
       "tier_1_local": 0.0,
       "tier_2_central": 800.0,

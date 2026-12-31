@@ -43,53 +43,6 @@ def _validate_iso_date(date: str) -> str:
     return cleaned
 
 
-def _fallback_calculate_quote(
-    date: str,
-    location: str,
-    guests_count: int,
-    musical_style: str,
-    band_size: int,
-    sound_required: bool,
-) -> dict[str, Any]:
-    """Deterministic quote fallback aligned with rules_config.json until pricing_calc is implemented."""
-    config = pricing_calc.load_pricing_config()
-    base_rate = float(config.get("base_rate_per_musician", 1200.0))
-    management_fee = float(config.get("management_fee", 2100.0))
-    sound_total_fee = float(config.get("sound_total_fee", 3000.0))
-    travel_tiers = config.get("travel_tiers", {})
-    seasonal_cfg = config.get("seasonal_adjustments", {})
-
-    base_musicians_cost = float(band_size) * base_rate
-    normalized_loc = (location or "").strip().lower()
-    travel_surcharge = (
-        float(travel_tiers.get("tier_1_local", 0.0))
-        if any(k in normalized_loc for k in ("ירושלים", "jerusalem"))
-        else float(travel_tiers.get("tier_2_central", 800.0))
-    )
-    sound_equipment_cost = sound_total_fee if sound_required else 0.0
-    subtotal = base_musicians_cost + management_fee + travel_surcharge + sound_equipment_cost
-    multiplier = pricing_calc._get_seasonal_multiplier(date, seasonal_cfg)
-    seasonal_adjustment = round(subtotal * (multiplier - 1.0), 2)
-    total_exact_price = round(subtotal + seasonal_adjustment, 2)
-
-    min_offset = float(config.get("customer_range_min_offset", 700.0))
-    max_offset = float(config.get("customer_range_max_offset", 500.0))
-    return {
-        "customer_price_range": {
-            "min_price": round(max(0.0, total_exact_price - min_offset), 2),
-            "max_price": round(total_exact_price + max_offset, 2),
-        },
-        "manager_exact_breakdown": {
-            "base_musicians_cost": round(base_musicians_cost, 2),
-            "management_fee": round(management_fee, 2),
-            "travel_surcharge": round(travel_surcharge, 2),
-            "sound_equipment_cost": round(sound_equipment_cost, 2),
-            "seasonal_adjustment": seasonal_adjustment,
-            "total_exact_price": total_exact_price,
-        },
-    }
-
-
 def check_date_availability(date: str) -> dict[str, Any]:
     """Check calendar availability, past-date validity, and >6-month confirmation flag."""
     cleaned_date = _validate_iso_date(date)
@@ -251,27 +204,17 @@ def calculate_quote(
     if isinstance(dj_overtime_half_hours, bool) or not isinstance(dj_overtime_half_hours, int) or dj_overtime_half_hours < 0:
         raise ValueError("dj_overtime_half_hours must be a non-negative integer.")
 
-    try:
-        return pricing_calc.calculate_quote(
-            cleaned_date,
-            location.strip(),
-            guests_count,
-            musical_style.strip(),
-            band_size,
-            sound_required,
-            requested_musicians=requested_musicians,
-            wedding_format=wedding_format or "full_wedding",
-            dj_overtime_half_hours=dj_overtime_half_hours,
-        )
-    except NotImplementedError:
-        return _fallback_calculate_quote(
-            cleaned_date,
-            location.strip(),
-            guests_count,
-            musical_style.strip(),
-            band_size,
-            sound_required,
-        )
+    return pricing_calc.calculate_quote(
+        cleaned_date,
+        location.strip(),
+        guests_count,
+        musical_style.strip(),
+        band_size,
+        sound_required,
+        requested_musicians=requested_musicians,
+        wedding_format=wedding_format or "full_wedding",
+        dj_overtime_half_hours=dj_overtime_half_hours,
+    )
 
 
 tools: list[dict[str, Any]] = [
