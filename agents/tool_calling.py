@@ -182,12 +182,9 @@ def calculate_quote(
     requested_musicians: list[str] | None = None,
     wedding_format: str = "full_wedding",
     dj_overtime_half_hours: int = 0,
+    band_overtime_half_hours: int = 0,
 ) -> dict[str, Any]:
-    """Calculate a deterministic price range and exact manager breakdown.
-
-    Delegates to `logic.pricing_calc.calculate_quote` and falls back to the
-    app.py deterministic quote calculation if `pricing_calc` raises `NotImplementedError`.
-    """
+    """Calculate a deterministic price range and exact manager breakdown."""
     cleaned_date = _validate_iso_date(date)
     if not isinstance(location, str) or not location.strip():
         raise ValueError("location must be a non-empty city or venue name.")
@@ -203,6 +200,8 @@ def calculate_quote(
         raise ValueError("requested_musicians must be a list of musician names or null.")
     if isinstance(dj_overtime_half_hours, bool) or not isinstance(dj_overtime_half_hours, int) or dj_overtime_half_hours < 0:
         raise ValueError("dj_overtime_half_hours must be a non-negative integer.")
+    if isinstance(band_overtime_half_hours, bool) or not isinstance(band_overtime_half_hours, int) or band_overtime_half_hours < 0:
+        raise ValueError("band_overtime_half_hours must be a non-negative integer.")
 
     return pricing_calc.calculate_quote(
         cleaned_date,
@@ -214,6 +213,7 @@ def calculate_quote(
         requested_musicians=requested_musicians,
         wedding_format=wedding_format or "full_wedding",
         dj_overtime_half_hours=dj_overtime_half_hours,
+        band_overtime_half_hours=band_overtime_half_hours,
     )
 
 
@@ -351,9 +351,17 @@ tools: list[dict[str, Any]] = [
                     "dj_overtime_half_hours": {
                         "type": "integer",
                         "description": (
-                            "Required when wedding_format is 'two_rounds_with_dj': estimated extra DJ time "
-                            "beyond the band's 5 standard hours, in half-hour units (e.g., 2 for 1 hour = 600 NIS "
-                            "for the sound technician at 300 NIS per half hour). Use 0 for other formats."
+                            "Optional extra DJ time beyond standard hours in half-hour units "
+                            "(applies to 'one_round_with_dj' and 'two_rounds_with_dj', e.g., 2 for 1 hour "
+                            "= 600 NIS for the sound technician at 300 NIS per half hour). Use 0 if no extra DJ time."
+                        ),
+                    },
+                    "band_overtime_half_hours": {
+                        "type": "integer",
+                        "description": (
+                            "Optional extra live band time beyond standard hours in half-hour units "
+                            "(per musician rate from rules_config.json, default 100 NIS per musician per half hour). "
+                            "Use 0 if no band overtime."
                         ),
                     },
                 },
@@ -398,6 +406,17 @@ tools: list[dict[str, Any]] = [
                             "band_size": {"type": ["integer", "null"]},
                             "sound_required": {"type": "boolean"},
                             "musical_style": {"type": "string"},
+                            "wedding_format": {
+                                "type": ["string", "null"],
+                                "enum": [
+                                    "full_wedding",
+                                    "one_round",
+                                    "chuppah_only",
+                                    "one_round_with_dj",
+                                    "two_rounds_with_dj",
+                                    None,
+                                ],
+                            },
                         },
                         "required": [
                             "client_name",
@@ -456,6 +475,7 @@ tools: list[dict[str, Any]] = [
                                     "seasonal_adjustment": {"type": "number"},
                                     "dj_addon_cost": {"type": "number"},
                                     "soundman_overtime_cost": {"type": "number"},
+                                    "band_overtime_cost": {"type": "number"},
                                     "total_exact_price": {"type": "number"},
                                 },
                                 "required": [
