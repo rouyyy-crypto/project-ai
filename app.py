@@ -42,16 +42,31 @@ from logic.database import (
     list_musicians,
     list_venues,
     load_pricing_config,
+    load_thresholds_config,
     save_lead,
     save_pricing_config,
+    save_thresholds_config,
+    update_booked_date,
     update_lead_details,
     update_lead_status,
     update_lead_transcript,
+    update_musician,
     update_musician_rate,
+    update_venue,
     upsert_in_progress_lead,
 )
 from logic.locations import KNOWN_CITY_TIERS, normalize_location_text
 from logic.rules_engine import check_availability_and_rules
+
+WEDDING_FORMAT_CHOICES: list[tuple[str, str]] = [
+    ("לא צוין", ""),
+    ("חתונה מלאה (שני סבבים)", "full_wedding"),
+    ("סבב אחד", "one_round"),
+    ("כיסא כלה וחופה בלבד", "chuppah_only"),
+    ("סבב אחד + DJ", "one_round_with_dj"),
+    ("שני סבבים + DJ", "two_rounds_with_dj"),
+]
+WEDDING_FORMAT_LABELS: dict[str, str] = {val: label for label, val in WEDDING_FORMAT_CHOICES if val}
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 RULES_CONFIG_PATH = Path(__file__).resolve().parent / "logic" / "rules_config.json"
@@ -1552,8 +1567,11 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
     event_sound_label = "כולל הגברה וסאונד" if lead.get("sound_required", 1) else "ללא הגברה"
     guests_val = lead.get("guests_count")
     band_size_val = lead.get("band_size")
+    wf_raw = (lead.get("wedding_format") or "").strip()
+    wf_label = WEDDING_FORMAT_LABELS.get(wf_raw, wf_raw or "—")
     event_details_parts = [
         f"<strong>סוג אירוע:</strong> {html.escape(str(lead.get('event_type') or '—'))}",
+        f"<strong>פורמט:</strong> {html.escape(str(wf_label))}",
         f"<strong>תאריך:</strong> {html.escape(str(lead.get('event_date') or '—'))}",
         f"<strong>מיקום/אולם:</strong> {html.escape(str(lead.get('venue_name') or '—'))}",
         f"<strong>אורחים:</strong> {html.escape(str(guests_val) if guests_val is not None else '—')}",
@@ -1763,15 +1781,16 @@ def on_delete_lead(
 def _load_lead_edit_fields(lead_id: int | None):
     """Populate the Manager lead edit form from the selected lead record."""
     if not lead_id:
-        return "", "", "", "", "", None, None, "", True, "", None, None, None, ""
+        return "", "", "", "", "", "", None, None, "", True, "", None, None, None, ""
     lead = get_lead_by_id(int(lead_id))
     if not lead:
-        return "", "", "", "", "", None, None, "", True, "", None, None, None, ""
+        return "", "", "", "", "", "", None, None, "", True, "", None, None, None, ""
     return (
         lead.get("client_name") or "",
         lead.get("client_phone") or "",
         lead.get("event_date") or "",
         lead.get("event_type") or "",
+        lead.get("wedding_format") or "",
         lead.get("venue_name") or "",
         lead.get("guests_count"),
         lead.get("band_size"),
@@ -1792,6 +1811,7 @@ def on_save_lead_details(
     client_phone: str,
     event_date: str,
     event_type: str,
+    wedding_format: str,
     venue_name: str,
     guests_count: float | None,
     band_size: float | None,
@@ -1813,6 +1833,7 @@ def on_save_lead_details(
             client_phone=client_phone,
             event_date=event_date,
             event_type=event_type,
+            wedding_format=wedding_format or "",
             venue_name=venue_name,
             guests_count=int(guests_count) if guests_count is not None else None,
             band_size=int(band_size) if band_size is not None else None,
@@ -1830,6 +1851,95 @@ def on_save_lead_details(
         return (*refresh_dashboard(status_filter, selected_lead_id=int(lead_id)), f"❌ שגיאה בפורמט (תאריך נדרש YYYY-MM-DD): {exc}")
     except Exception as exc:
         return (*refresh_dashboard(status_filter, selected_lead_id=int(lead_id)), f"❌ שגיאה בשמירת הליד: {exc}")
+
+
+def on_recalculate_lead_price(
+    lead_id: int | None,
+    status_filter: str,
+    client_name: str,
+    client_phone: str,
+    event_date: str,
+    event_type: str,
+    wedding_format: str,
+    venue_name: str,
+    guests_count: float | None,
+    band_size: float | None,
+    musical_style: str,
+    sound_required: bool,
+    requested_instruments: str,
+    min_price: float | None,
+    max_price: float | None,
+    quoted_price: float | None,
+    conversation_summary: str,
+):
+    """Recalculate deterministic quote from current edit fields and persist updated breakdown."""
+    if not lead_id:
+        return (
+            *refresh_dashboard(status_filter, selected_lead_id=None),
+            min_price,
+            max_price,
+            quoted_price,
+            "❌ לא נבחר ליד לחישוב מחיר.",
+        )
+    try:
+        from logic.pricing_calc import calculate_quote
+
+        cleaned_date = (event_date or "").strip()
+        cleaned_loc = (venue_name or "").strip()
+        cleaned_style = (musical_style or "").strip() or "ישראלי-חסידי"
+        parsed_guests = int(guests_count) if guests_count is not None else 0
+        parsed_band = int(band_size) if band_size is not None else 0
+        parsed_format = (wedding_format or "").strip() or "full_wedding"
+
+        quote = calculate_quote(
+            date=cleaned_date,
+            location=cleaned_loc,
+            guests_count=parsed_guests,
+            musical_style=cleaned_style,
+            band_size=parsed_band,
+            sound_required=bool(sound_required),
+            wedding_format=parsed_format,
+        )
+        pr = quote["customer_price_range"]
+        bd = quote["manager_exact_breakdown"]
+        new_min = float(pr["min_price"])
+        new_max = float(pr["max_price"])
+        new_exact = float(bd["total_exact_price"])
+
+        update_lead_details(
+            int(lead_id),
+            client_name=client_name,
+            client_phone=client_phone,
+            event_date=cleaned_date,
+            event_type=event_type,
+            wedding_format=parsed_format,
+            venue_name=cleaned_loc,
+            guests_count=parsed_guests,
+            band_size=parsed_band,
+            musical_style=cleaned_style,
+            sound_required=bool(sound_required),
+            requested_instruments=requested_instruments,
+            min_price=new_min,
+            max_price=new_max,
+            quoted_price=new_exact,
+            conversation_summary=conversation_summary,
+            price_breakdown=bd,
+        )
+        return (
+            *refresh_dashboard(status_filter, selected_lead_id=int(lead_id)),
+            new_min,
+            new_max,
+            new_exact,
+            f"✅ המחיר חושב מחדש ונשמר (מדויק למנהל: ₪{new_exact:,.0f}).",
+        )
+    except Exception as exc:
+        return (
+            *refresh_dashboard(status_filter, selected_lead_id=int(lead_id)),
+            min_price,
+            max_price,
+            quoted_price,
+            f"❌ שגיאה בחישוב מחיר מחדש: {exc}",
+        )
 
 
 def _musicians_rows() -> list[list[Any]]:
@@ -1910,6 +2020,33 @@ def on_add_musician(name: str, instrument: str, rate: float, status: str, phone:
         return _musicians_rows(), f"❌ שגיאה: {exc}", name, instrument, rate, status, phone, address
 
 
+def on_update_musician_full(
+    musician_id: float | None,
+    name: str,
+    instrument: str,
+    rate: float,
+    status: str,
+    phone: str,
+    address: str,
+):
+    if not musician_id:
+        return _musicians_rows(), "❌ יש להזין מזהה נגן לעדכון."
+    try:
+        ok = update_musician(
+            int(musician_id),
+            name=name,
+            instrument=instrument,
+            rate=float(rate),
+            status=status or "קבוע",
+            phone=phone or "",
+            address=address or "",
+        )
+        msg = f"✅ פרטי נגן #{int(musician_id)} עודכנו." if ok else "❌ לא נמצא נגן עם מזהה זה."
+        return _musicians_rows(), msg
+    except Exception as exc:
+        return _musicians_rows(), f"❌ שגיאה: {exc}"
+
+
 def on_update_musician_rate(musician_id: float | None, new_rate: float):
     if not musician_id:
         return _musicians_rows(), "❌ יש להזין מזהה נגן לעדכון."
@@ -1936,6 +2073,29 @@ def on_add_venue(venue_name: str, address: str, distance_category: int, notes: s
         return _venues_rows(), f"❌ שגיאה: {exc}", venue_name, address, distance_category, notes
 
 
+def on_update_venue(
+    venue_id: float | None,
+    venue_name: str,
+    address: str,
+    distance_category: int,
+    notes: str,
+):
+    if not venue_id:
+        return _venues_rows(), "❌ יש להזין מזהה אולם לעדכון."
+    try:
+        ok = update_venue(
+            int(venue_id),
+            venue_name=venue_name,
+            address=address,
+            distance_category=int(distance_category),
+            notes=notes or "",
+        )
+        msg = f"✅ פרטי אולם #{int(venue_id)} עודכנו." if ok else "❌ לא נמצא אולם עם מזהה זה."
+        return _venues_rows(), msg
+    except Exception as exc:
+        return _venues_rows(), f"❌ שגיאה: {exc}"
+
+
 def on_delete_venue(venue_id: float | None):
     if not venue_id:
         return _venues_rows(), "❌ יש להזין מזהה אולם למחיקה."
@@ -1949,6 +2109,17 @@ def on_add_booked_date(event_date: str, description: str):
         return _booked_dates_rows(), f"✅ התאריך נשמר ביומן (#{new_id}).", "", ""
     except (ValueError, Exception) as exc:
         return _booked_dates_rows(), f"❌ שגיאה (פורמט נדרש YYYY-MM-DD): {exc}", event_date, description
+
+
+def on_update_booked_date(booked_id: float | None, event_date: str, description: str):
+    if not booked_id:
+        return _booked_dates_rows(), "❌ יש להזין מזהה תאריך לעדכון."
+    try:
+        ok = update_booked_date(int(booked_id), event_date=event_date, description=description or "")
+        msg = f"✅ תאריך #{int(booked_id)} עודכן." if ok else "❌ לא נמצא תאריך עם מזהה זה."
+        return _booked_dates_rows(), msg
+    except Exception as exc:
+        return _booked_dates_rows(), f"❌ שגיאה (פורמט נדרש YYYY-MM-DD): {exc}"
 
 
 def on_delete_booked_date(booked_id: float | None):
@@ -2036,12 +2207,53 @@ def _empty_dashboard_tuple():
     return empty_html, [], gr.update(choices=[], value=None), "", empty_html, empty_html, empty_html
 
 
+def _thresholds_values_tuple() -> tuple[Any, ...]:
+    cfg = load_thresholds_config()
+    blocked = cfg.get("blocked_locations")
+    blocked_csv = ", ".join(str(x).strip() for x in blocked if str(x).strip()) if isinstance(blocked, list) else ""
+    return (
+        int(cfg.get("min_guests", 50)),
+        int(cfg.get("max_guests", 1500)),
+        int(cfg.get("min_band_size", 5)),
+        int(cfg.get("chuppah_only_min_band_size", 3)),
+        float(cfg.get("min_budget", 4000.0)),
+        int(cfg.get("date_confirmation_days", 180)),
+        blocked_csv,
+    )
+
+
+def on_save_thresholds_config(
+    min_guests: float,
+    max_guests: float,
+    min_band_size: float,
+    chuppah_min_band_size: float,
+    min_budget: float,
+    date_confirmation_days: float,
+    blocked_locations_csv: str,
+):
+    try:
+        blocked = [item.strip() for item in (blocked_locations_csv or "").split(",") if item.strip()]
+        save_thresholds_config(
+            min_guests=int(min_guests),
+            max_guests=int(max_guests),
+            min_band_size=int(min_band_size),
+            chuppah_only_min_band_size=int(chuppah_min_band_size),
+            min_budget=float(min_budget),
+            date_confirmation_days=int(date_confirmation_days),
+            blocked_locations=blocked,
+        )
+        return "✅ כללי הסף נשמרו ב-rules_config.json."
+    except Exception as exc:
+        return f"❌ שגיאה בשמירת כללי הסף: {exc}"
+
+
 def _empty_edit_fields_tuple():
-    return "", "", "", "", "", None, None, "", True, "", None, None, None, ""
+    return "", "", "", "", "", "", None, None, "", True, "", None, None, None, ""
 
 
 def _empty_management_tuple():
-    return [], [], [], *(None,) * 16, "", "", ""
+    # 3 tables + 16 numeric pricing fields + 3 CSV month fields + 6 numeric threshold fields + 1 blocked CSV
+    return [], [], [], *(None,) * 16, "", "", "", *(None,) * 6, ""
 
 
 def on_manager_login(password: str | None, status_filter: str):
@@ -2089,12 +2301,13 @@ def on_manager_logout():
 
 
 def refresh_management_panels():
-    """Reload musicians, venues, booked dates tables and all pricing inputs from DB/config."""
+    """Reload musicians, venues, booked dates tables, pricing inputs, and threshold inputs from DB/config."""
     return (
         _musicians_rows(),
         _venues_rows(),
         _booked_dates_rows(),
         *_pricing_values_tuple(),
+        *_thresholds_values_tuple(),
     )
 
 
@@ -2372,6 +2585,11 @@ def create_app() -> gr.Blocks:
                     e_client_phone = gr.Textbox(label="טלפון")
                     e_event_date = gr.Textbox(label="תאריך אירוע (YYYY-MM-DD)", placeholder="2027-07-15")
                     e_event_type = gr.Textbox(label="סוג אירוע")
+                    e_wedding_format = gr.Dropdown(
+                        label="פורמט אירוע",
+                        choices=WEDDING_FORMAT_CHOICES,
+                        value="",
+                    )
                 with gr.Row():
                     e_venue_name = gr.Textbox(label="מיקום / אולם")
                     e_guests_count = gr.Number(label="כמות אורחים", precision=0)
@@ -2386,6 +2604,7 @@ def create_app() -> gr.Blocks:
                 e_conversation_summary = gr.Textbox(label="סיכום שיחה", lines=2)
                 with gr.Row():
                     btn_save_lead_edits = gr.Button("💾 שמור שינויים בליד", variant="primary")
+                    btn_recalc_price = gr.Button("🔄 חשב מחיר מחדש", variant="secondary")
                     edit_lead_msg = gr.Markdown()
 
             with gr.Accordion("⚙️ ניהול מאגר נתונים ומחירון (DB + rules_config.json)", open=False):
@@ -2408,7 +2627,8 @@ def create_app() -> gr.Blocks:
                             btn_add_musician = gr.Button("➕ הוסף נגן", variant="primary")
                             m_target_id = gr.Number(label="מזהה נגן לעדכון/מחיקה", precision=0)
                             m_new_rate = gr.Number(label="תעריף חדש (₪)", value=1200)
-                            btn_update_musician = gr.Button("💾 עדכן תעריף")
+                            btn_update_musician = gr.Button("💾 עדכן תעריף בלבד")
+                            btn_update_musician_full = gr.Button("✏️ עדכן את כל פרטי הנגן")
                             btn_delete_musician = gr.Button("🗑️ מחק נגן", variant="stop")
                         musician_msg = gr.Markdown()
 
@@ -2426,7 +2646,8 @@ def create_app() -> gr.Blocks:
                             v_notes = gr.Textbox(label="הערות (אופציונלי)")
                         with gr.Row():
                             btn_add_venue = gr.Button("➕ הוסף אולם", variant="primary")
-                            v_target_id = gr.Number(label="מזהה אולם למחיקה", precision=0)
+                            v_target_id = gr.Number(label="מזהה אולם לעדכון/מחיקה", precision=0)
+                            btn_update_venue = gr.Button("✏️ עדכן פרטי אולם")
                             btn_delete_venue = gr.Button("🗑️ מחק אולם", variant="stop")
                         venue_msg = gr.Markdown()
 
@@ -2441,7 +2662,8 @@ def create_app() -> gr.Blocks:
                             b_date = gr.Textbox(label="תאריך תפוס (YYYY-MM-DD)", placeholder="2027-08-12")
                             b_desc = gr.Textbox(label="תיאור / הערה")
                             btn_add_booked = gr.Button("➕ הוסף תאריך תפוס", variant="primary")
-                            b_target_id = gr.Number(label="מזהה תאריך למחיקה", precision=0)
+                            b_target_id = gr.Number(label="מזהה תאריך לעדכון/מחיקה", precision=0)
+                            btn_update_booked = gr.Button("✏️ עדכן תאריך")
                             btn_delete_booked = gr.Button("🗑️ הסר תאריך", variant="stop")
                         booked_msg = gr.Markdown()
 
@@ -2475,6 +2697,24 @@ def create_app() -> gr.Blocks:
                         btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
                         pricing_msg = gr.Markdown()
 
+                    with gr.Tab("⚖️ כללי סף"):
+                        init_thresholds = _thresholds_values_tuple()
+                        with gr.Row():
+                            t_min_guests = gr.Number(label="מינימום אורחים", value=init_thresholds[0], precision=0)
+                            t_max_guests = gr.Number(label="מקסימום אורחים", value=init_thresholds[1], precision=0)
+                            t_min_band = gr.Number(label="מינימום נגנים (אירוע רגיל)", value=init_thresholds[2], precision=0)
+                            t_chuppah_min_band = gr.Number(label="מינימום נגנים (חופה בלבד)", value=init_thresholds[3], precision=0)
+                        with gr.Row():
+                            t_min_budget = gr.Number(label="תקציב מינימום (₪)", value=init_thresholds[4])
+                            t_date_confirm_days = gr.Number(label="סף ימים לאישור תאריך רחוק", value=init_thresholds[5], precision=0)
+                        t_blocked_locations = gr.Textbox(
+                            label="אזורים / מיקומים חסומים (מופרדים בפסיקים)",
+                            value=init_thresholds[6],
+                            lines=2,
+                        )
+                        btn_save_thresholds = gr.Button("💾 שמור כללי סף", variant="primary")
+                        thresholds_msg = gr.Markdown()
+
         dashboard_outputs = [
             kpi_html_box,
             leads_table,
@@ -2490,6 +2730,7 @@ def create_app() -> gr.Blocks:
             e_client_phone,
             e_event_date,
             e_event_type,
+            e_wedding_format,
             e_venue_name,
             e_guests_count,
             e_band_size,
@@ -2525,6 +2766,13 @@ def create_app() -> gr.Blocks:
             p_peak_months,
             p_winter_months,
             p_std_months,
+            t_min_guests,
+            t_max_guests,
+            t_min_band,
+            t_chuppah_min_band,
+            t_min_budget,
+            t_date_confirm_days,
+            t_blocked_locations,
         ]
 
         auth_all_outputs = [
@@ -2642,6 +2890,15 @@ def create_app() -> gr.Blocks:
             inputs=[],
             outputs=[booked_table],
         )
+        btn_recalc_price.click(
+            fn=on_recalculate_lead_price,
+            inputs=[lead_selector, status_filter, *edit_lead_outputs],
+            outputs=[*dashboard_outputs, e_min_price, e_max_price, e_quoted_price, edit_lead_msg],
+        ).then(
+            fn=_booked_dates_rows,
+            inputs=[],
+            outputs=[booked_table],
+        )
         for status_btn, target_status in (
             (btn_close_deal, STATUS_CLOSED),
             (btn_cancel_deal, STATUS_CANCELLED),
@@ -2678,6 +2935,11 @@ def create_app() -> gr.Blocks:
             inputs=[m_target_id, m_new_rate],
             outputs=[musicians_table, musician_msg],
         )
+        btn_update_musician_full.click(
+            fn=on_update_musician_full,
+            inputs=[m_target_id, m_name, m_inst, m_rate, m_status, m_phone, m_addr],
+            outputs=[musicians_table, musician_msg],
+        )
         btn_delete_musician.click(
             fn=on_delete_musician,
             inputs=[m_target_id],
@@ -2688,6 +2950,11 @@ def create_app() -> gr.Blocks:
             inputs=[v_name, v_addr, v_dist, v_notes],
             outputs=[venues_table, venue_msg, v_name, v_addr, v_dist, v_notes],
         )
+        btn_update_venue.click(
+            fn=on_update_venue,
+            inputs=[v_target_id, v_name, v_addr, v_dist, v_notes],
+            outputs=[venues_table, venue_msg],
+        )
         btn_delete_venue.click(
             fn=on_delete_venue,
             inputs=[v_target_id],
@@ -2697,6 +2964,11 @@ def create_app() -> gr.Blocks:
             fn=on_add_booked_date,
             inputs=[b_date, b_desc],
             outputs=[booked_table, booked_msg, b_date, b_desc],
+        )
+        btn_update_booked.click(
+            fn=on_update_booked_date,
+            inputs=[b_target_id, b_date, b_desc],
+            outputs=[booked_table, booked_msg],
         )
         btn_delete_booked.click(
             fn=on_delete_booked_date,
@@ -2727,6 +2999,19 @@ def create_app() -> gr.Blocks:
                 p_std_months,
             ],
             outputs=[pricing_msg],
+        )
+        btn_save_thresholds.click(
+            fn=on_save_thresholds_config,
+            inputs=[
+                t_min_guests,
+                t_max_guests,
+                t_min_band,
+                t_chuppah_min_band,
+                t_min_budget,
+                t_date_confirm_days,
+                t_blocked_locations,
+            ],
+            outputs=[thresholds_msg],
         )
 
     return demo

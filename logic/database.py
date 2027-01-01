@@ -125,6 +125,7 @@ def _ensure_lead_columns(cursor: sqlite3.Cursor) -> None:
         "updated_at": "TEXT",
         "session_id": "TEXT",
         "conversation_stage": "TEXT",
+        "wedding_format": "TEXT",
     }
     for col_name, col_type in migrations.items():
         if col_name not in existing_cols:
@@ -281,6 +282,7 @@ def save_lead(
         now_iso,
         session_id or "",
         resolved_stage,
+        lead_input.get("wedding_format") or backend_response.get("wedding_format") or "",
     )
 
     conn = sqlite3.connect(resolved)
@@ -324,7 +326,8 @@ def save_lead(
                 requested_instruments = ?, quoted_price = ?, chat_transcript = ?, status = ?,
                 min_price = ?, max_price = ?, price_breakdown = ?, conversation_summary = ?,
                 disqualification_reason = ?, guests_count = ?, musical_style = ?, band_size = ?,
-                sound_required = ?, updated_at = ?, session_id = ?, conversation_stage = ?
+                sound_required = ?, updated_at = ?, session_id = ?, conversation_stage = ?,
+                wedding_format = ?
             WHERE id_lead = ?
             """,
             (*values, existing_id),
@@ -338,9 +341,9 @@ def save_lead(
                 requested_instruments, quoted_price, chat_transcript, status,
                 min_price, max_price, price_breakdown, conversation_summary,
                 disqualification_reason, guests_count, musical_style, band_size,
-                sound_required, updated_at, session_id, conversation_stage
+                sound_required, updated_at, session_id, conversation_stage, wedding_format
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             values,
         )
@@ -963,6 +966,8 @@ def update_lead_details(
     max_price: float | None = None,
     quoted_price: float | None = None,
     conversation_summary: str = "",
+    wedding_format: str = "",
+    price_breakdown: dict[str, Any] | str | None = None,
     db_path: str | Path | None = None,
 ) -> bool:
     """Update editable lead fields from the Manager Dashboard without changing status or transcript."""
@@ -1007,28 +1012,34 @@ def update_lead_details(
                 f"התאריך {cleaned_date} כבר תפוס ביומן ({conflict_desc}). שחררו את התאריך או בחרו תאריך אחר."
             )
 
-    price_changed = (
-        (old_quoted_price is None) != (new_quoted_val is None)
-        or (
-            old_quoted_price is not None
-            and new_quoted_val is not None
-            and round(float(old_quoted_price), 2) != round(new_quoted_val, 2)
+    if price_breakdown is not None:
+        if isinstance(price_breakdown, dict):
+            new_breakdown_raw = json.dumps(price_breakdown, ensure_ascii=False)
+        else:
+            new_breakdown_raw = str(price_breakdown)
+    else:
+        price_changed = (
+            (old_quoted_price is None) != (new_quoted_val is None)
+            or (
+                old_quoted_price is not None
+                and new_quoted_val is not None
+                and round(float(old_quoted_price), 2) != round(new_quoted_val, 2)
+            )
         )
-    )
-    if price_changed:
-        if new_quoted_val is None:
-            new_breakdown_raw = None
-        elif old_breakdown_raw:
-            try:
-                parsed_bd = json.loads(old_breakdown_raw)
-                if isinstance(parsed_bd, dict):
-                    parsed_bd["total_exact_price"] = round(new_quoted_val, 2)
-                    parsed_bd["manual_override"] = True
-                    new_breakdown_raw = json.dumps(parsed_bd, ensure_ascii=False)
-                else:
-                    new_breakdown_raw = None
-            except json.JSONDecodeError:
+        if price_changed:
+            if new_quoted_val is None:
                 new_breakdown_raw = None
+            elif old_breakdown_raw:
+                try:
+                    parsed_bd = json.loads(old_breakdown_raw)
+                    if isinstance(parsed_bd, dict):
+                        parsed_bd["total_exact_price"] = round(new_quoted_val, 2)
+                        parsed_bd["manual_override"] = True
+                        new_breakdown_raw = json.dumps(parsed_bd, ensure_ascii=False)
+                    else:
+                        new_breakdown_raw = None
+                except json.JSONDecodeError:
+                    new_breakdown_raw = None
 
     cursor.execute(
         """
@@ -1048,6 +1059,7 @@ def update_lead_details(
             quoted_price = ?,
             price_breakdown = ?,
             conversation_summary = ?,
+            wedding_format = ?,
             updated_at = ?
         WHERE id_lead = ?
         """,
@@ -1067,6 +1079,7 @@ def update_lead_details(
             new_quoted_val,
             new_breakdown_raw,
             (conversation_summary or "").strip(),
+            (wedding_format or "").strip(),
             _utc_now_iso(),
             int(lead_id),
         ),
@@ -1159,6 +1172,51 @@ def add_musician(
         return new_id
 
 
+def update_musician(
+    musician_id: int,
+    *,
+    name: str,
+    instrument: str,
+    rate: float,
+    status: str = "קבוע",
+    phone: str = "",
+    address: str = "",
+    notes: str | None = None,
+    db_path: str | Path | None = None,
+) -> bool:
+    """Update all editable fields of a musician by id_musician."""
+    cleaned_name = (name or "").strip()
+    cleaned_inst = (instrument or "").strip()
+    if not cleaned_name or not cleaned_inst:
+        raise ValueError("חובה להזין שם נגן וכלי נגינה.")
+    if float(rate) < 0:
+        raise ValueError("תעריף נגן חייב להיות מספר חיובי.")
+    init_db(db_path)
+    with _db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        if notes is None:
+            cursor.execute(
+                """
+                UPDATE musicians
+                SET name = ?, instrument = ?, rate = ?, status = ?, phone = ?, address = ?
+                WHERE id_musician = ?
+                """,
+                (cleaned_name, cleaned_inst, float(rate), (status or "קבוע").strip(), (phone or "").strip(), (address or "").strip(), int(musician_id)),
+            )
+        else:
+            cursor.execute(
+                """
+                UPDATE musicians
+                SET name = ?, instrument = ?, rate = ?, status = ?, phone = ?, address = ?, notes = ?
+                WHERE id_musician = ?
+                """,
+                (cleaned_name, cleaned_inst, float(rate), (status or "קבוע").strip(), (phone or "").strip(), (address or "").strip(), notes.strip(), int(musician_id)),
+            )
+        changed = cursor.rowcount > 0
+        conn.commit()
+        return changed
+
+
 def update_musician_rate(musician_id: int, new_rate: float, db_path: str | Path | None = None) -> bool:
     """Update a musician's rate by id_musician."""
     if float(new_rate) < 0:
@@ -1221,6 +1279,39 @@ def add_venue(
         return new_id
 
 
+def update_venue(
+    venue_id: int,
+    *,
+    venue_name: str,
+    address: str,
+    distance_category: int = 1,
+    notes: str = "",
+    db_path: str | Path | None = None,
+) -> bool:
+    """Update an existing venue by id_venue."""
+    cleaned_name = (venue_name or "").strip()
+    cleaned_addr = (address or "").strip()
+    if not cleaned_name or not cleaned_addr:
+        raise ValueError("חובה להזין שם אולם וכתובת/עיר.")
+    cat = int(distance_category)
+    if cat not in (1, 2, 3):
+        raise ValueError("קטגוריית מרחק חייבת להיות 1, 2 או 3.")
+    init_db(db_path)
+    with _db_connection(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            UPDATE venues
+            SET venue_name = ?, address = ?, distance_category = ?, notes = ?
+            WHERE id_venue = ?
+            """,
+            (cleaned_name, cleaned_addr, cat, (notes or "").strip(), int(venue_id)),
+        )
+        changed = cursor.rowcount > 0
+        conn.commit()
+        return changed
+
+
 def delete_venue(venue_id: int, db_path: str | Path | None = None) -> bool:
     """Delete a venue by id_venue."""
     init_db(db_path)
@@ -1263,6 +1354,33 @@ def add_booked_date(
             new_id = int(cursor.lastrowid)
             conn.commit()
             return new_id
+    except sqlite3.IntegrityError as exc:
+        raise ValueError(f"התאריך {cleaned_date} כבר תפוס ביומן.") from exc
+
+
+def update_booked_date(
+    booked_id: int,
+    *,
+    event_date: str,
+    description: str = "",
+    db_path: str | Path | None = None,
+) -> bool:
+    """Update an existing booked_dates entry by id_booked."""
+    cleaned_date = (event_date or "").strip()
+    if not cleaned_date:
+        raise ValueError("חובה להזין תאריך בפורמט YYYY-MM-DD.")
+    datetime.strptime(cleaned_date, "%Y-%m-%d")
+    init_db(db_path)
+    try:
+        with _db_connection(db_path) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE booked_dates SET event_date = ?, description = ? WHERE id_booked = ?",
+                (cleaned_date, (description or "").strip(), int(booked_id)),
+            )
+            changed = cursor.rowcount > 0
+            conn.commit()
+            return changed
     except sqlite3.IntegrityError as exc:
         raise ValueError(f"התאריך {cleaned_date} כבר תפוס ביומן.") from exc
 
@@ -1356,6 +1474,50 @@ def save_pricing_config(
     data["pricing"] = pricing
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return pricing
+
+
+def load_thresholds_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Read the thresholds section from rules_config.json."""
+    path = Path(config_path) if config_path else _rules_config_path()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return dict(data.get("thresholds") or {})
+
+
+def save_thresholds_config(
+    *,
+    min_guests: int,
+    max_guests: int,
+    min_band_size: int,
+    chuppah_only_min_band_size: int,
+    min_budget: float,
+    date_confirmation_days: int,
+    blocked_locations: list[str] | None = None,
+    config_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Update business threshold parameters in rules_config.json while preserving other keys."""
+    if int(min_guests) <= 0 or int(max_guests) < int(min_guests):
+        raise ValueError("טווח האורחים לא תקין (מינימום חייב להיות חיובי וקטן ממקסימום).")
+    if int(min_band_size) <= 0 or int(chuppah_only_min_band_size) <= 0:
+        raise ValueError("גודל הרכב מינימלי חייב להיות מספר חיובי.")
+    if float(min_budget) < 0:
+        raise ValueError("תקציב מינימום חייב להיות לא-שלילי.")
+    if int(date_confirmation_days) < 0:
+        raise ValueError("מספר הימים לאישור תאריך רחוק חייב להיות לא-שלילי.")
+
+    path = Path(config_path) if config_path else _rules_config_path()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    thresholds = dict(data.get("thresholds") or {})
+    thresholds["min_guests"] = int(min_guests)
+    thresholds["max_guests"] = int(max_guests)
+    thresholds["min_band_size"] = int(min_band_size)
+    thresholds["chuppah_only_min_band_size"] = int(chuppah_only_min_band_size)
+    thresholds["min_budget"] = float(min_budget)
+    thresholds["date_confirmation_days"] = int(date_confirmation_days)
+    if blocked_locations is not None:
+        thresholds["blocked_locations"] = [loc.strip() for loc in blocked_locations if str(loc).strip()]
+    data["thresholds"] = thresholds
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return thresholds
 
 
 if __name__ == "__main__":
