@@ -7,7 +7,9 @@ knowledge base (`data/*.txt`).
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import logging
 import os
 import re
 import threading
@@ -22,11 +24,24 @@ from logic.database import STATUS_IN_PROGRESS, normalize_status
 from logic.rules_engine import HEBREW_WEEKDAYS
 from agents.tool_calling import execute_tool_calls, tools
 
+logger = logging.getLogger(__name__)
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
 MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MODEL = MODEL
 MAX_TOOL_ROUNDS = 8
+DEFAULT_TIMEOUT_SECONDS = 30.0
+MAX_GENAI_RETRIES = 1
+
+_TIMEOUT_FALLBACK_MESSAGE = (
+    "סליחה, הפעולה לקחה יותר זמן מהרגיל 🙏 "
+    "אפשר לשלוח את ההודעה שוב בעוד רגע, ואנחנו כאן בשבילכם!"
+)
+_ERROR_FALLBACK_MESSAGE = (
+    "סליחה, הייתה תקלה זמנית בתקשורת עם המערכת שלנו 🙏 "
+    "אפשר לנסות שוב בעוד רגע או להשאיר לנו את שמות הזוג וטלפון כדי שמנהל הלהקה יחזור אליכם ישירות."
+)
 
 _KB_CACHE_LOCK = threading.Lock()
 _KB_CACHE: dict[str, Any] = {
@@ -63,8 +78,21 @@ def _load_dotenv_if_present() -> None:
         pass
 
 
+def _get_timeout_seconds() -> float:
+    """Resolve Gemini request timeout in seconds from env with safe default."""
+    raw = (os.getenv("GEMINI_TIMEOUT_SECONDS") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_TIMEOUT_SECONDS
+
+
 def _get_genai_client() -> genai.Client:
-    """Create a Google GenAI client instance using Gemini/OpenAI env key."""
+    """Create a Google GenAI client instance using Gemini/OpenAI env key and HTTP timeout."""
     _load_dotenv_if_present()
     api_key = (
         os.getenv("GEMINI_API_KEY")
@@ -72,7 +100,51 @@ def _get_genai_client() -> genai.Client:
         or os.getenv("OPENAI_API_KEY")
         or None
     )
-    return genai.Client(api_key=api_key)
+    timeout_ms = int(_get_timeout_seconds() * 1000)
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=timeout_ms))
+
+
+def _generate_content_safe(
+    client: genai.Client,
+    *,
+    model: str,
+    contents: list[types.Content],
+    config: types.GenerateContentConfig,
+    timeout_seconds: float | None = None,
+) -> Any:
+    """Invoke Gemini with bounded retries and an explicit wall-clock timeout."""
+    limit_sec = timeout_seconds if timeout_seconds is not None else _get_timeout_seconds()
+    last_exc: Exception | None = None
+    for attempt in range(MAX_GENAI_RETRIES + 1):
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(
+            client.models.generate_content,
+            model=model,
+            contents=contents,
+            config=config,
+        )
+        try:
+            return future.result(timeout=limit_sec)
+        except concurrent.futures.TimeoutError as exc:
+            last_exc = exc
+            future.cancel()
+            logger.warning(
+                "Gemini call timed out after %.1fs (attempt %d/%d).",
+                limit_sec,
+                attempt + 1,
+                MAX_GENAI_RETRIES + 1,
+            )
+        except Exception as exc:
+            last_exc = exc
+            logger.exception(
+                "Gemini call failed (attempt %d/%d): %s",
+                attempt + 1,
+                MAX_GENAI_RETRIES + 1,
+                exc,
+            )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+    raise last_exc if last_exc is not None else RuntimeError("Gemini call failed.")
 
 
 def _build_gemini_tools() -> list[types.Tool]:
@@ -360,16 +432,22 @@ def handle_message(
         tools=_build_gemini_tools(),
     )
 
-    response = client.models.generate_content(
-        model=model,
-        contents=contents,
-        config=config,
-    )
+    try:
+        response = _generate_content_safe(
+            client,
+            model=model,
+            contents=contents,
+            config=config,
+        )
+    except (concurrent.futures.TimeoutError, TimeoutError):
+        return _TIMEOUT_FALLBACK_MESSAGE
+    except Exception:
+        return _ERROR_FALLBACK_MESSAGE
 
     for _ in range(MAX_TOOL_ROUNDS):
         function_calls = response.function_calls or []
         if not function_calls:
-            return (response.text or "").strip()
+            return (response.text or "").strip() or _ERROR_FALLBACK_MESSAGE
 
         candidate_content = response.candidates[0].content if response.candidates else None
         if candidate_content is not None:
@@ -420,10 +498,16 @@ def handle_message(
             )
 
         contents.append(types.Content(role="user", parts=response_parts))
-        response = client.models.generate_content(
-            model=model,
-            contents=contents,
-            config=config,
-        )
+        try:
+            response = _generate_content_safe(
+                client,
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except (concurrent.futures.TimeoutError, TimeoutError):
+            return _TIMEOUT_FALLBACK_MESSAGE
+        except Exception:
+            return _ERROR_FALLBACK_MESSAGE
 
-    return (response.text or "").strip()
+    return (response.text or "").strip() or _TIMEOUT_FALLBACK_MESSAGE
