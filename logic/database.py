@@ -1299,6 +1299,7 @@ def save_pricing_config(
     chuppah_only_musician_deduction: float | None = None,
     dj_addon_fee: float | None = None,
     soundman_overtime_per_half_hour: float | None = None,
+    band_overtime_per_half_hour: float | None = None,
     peak_multiplier: float | None = None,
     winter_discount_multiplier: float | None = None,
     standard_multiplier: float | None = None,
@@ -1329,6 +1330,8 @@ def save_pricing_config(
         pricing["dj_addon_fee"] = float(dj_addon_fee)
     if soundman_overtime_per_half_hour is not None:
         pricing["soundman_overtime_per_half_hour"] = float(soundman_overtime_per_half_hour)
+    if band_overtime_per_half_hour is not None:
+        pricing["band_overtime_per_half_hour"] = float(band_overtime_per_half_hour)
 
     seasonal = dict(pricing.get("seasonal_adjustments") or {})
     if peak_multiplier is not None:

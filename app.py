@@ -1630,6 +1630,10 @@ def _render_lead_details(lead_id: int | None) -> tuple[str, str, str, str]:
             extra_breakdown_items.append(
                 f"<li>שעות נוספות סאונדמן: <strong>{_format_currency(bd.get('soundman_overtime_cost', 0))}</strong></li>"
             )
+        if "band_overtime_cost" in bd or bd.get("band_overtime_cost"):
+            extra_breakdown_items.append(
+                f"<li>שעות נוספות להקה: <strong>{_format_currency(bd.get('band_overtime_cost', 0))}</strong></li>"
+            )
         extra_breakdown_html = "".join(extra_breakdown_items)
         manual_override_note = (
             "<div style='font-size:0.85rem; color:#b45309; margin-top:4px;'>"
@@ -1888,6 +1892,7 @@ def _pricing_values_tuple() -> tuple[Any, ...]:
         float(cfg.get("chuppah_only_musician_deduction", 900.0)),
         float(cfg.get("dj_addon_fee", 2000.0)),
         float(cfg.get("soundman_overtime_per_half_hour", 300.0)),
+        float(cfg.get("band_overtime_per_half_hour", 100.0)),
         float(seasonal.get("peak_multiplier", 1.05)),
         float(seasonal.get("winter_discount_multiplier", 0.90)),
         float(seasonal.get("standard_multiplier", 1.00)),
@@ -1966,6 +1971,7 @@ def on_save_pricing_config(
     chuppah_deduction: float,
     dj_addon: float,
     soundman_overtime: float,
+    band_overtime: float,
     peak_mult: float,
     winter_mult: float,
     standard_mult: float,
@@ -1987,6 +1993,7 @@ def on_save_pricing_config(
             chuppah_only_musician_deduction=chuppah_deduction,
             dj_addon_fee=dj_addon,
             soundman_overtime_per_half_hour=soundman_overtime,
+            band_overtime_per_half_hour=band_overtime,
             peak_multiplier=peak_mult,
             winter_discount_multiplier=winter_mult,
             standard_multiplier=standard_mult,
@@ -2034,7 +2041,7 @@ def _empty_edit_fields_tuple():
 
 
 def _empty_management_tuple():
-    return [], [], [], *(None,) * 15, "", "", ""
+    return [], [], [], *(None,) * 16, "", "", ""
 
 
 def on_manager_login(password: str | None, status_filter: str):
@@ -2456,14 +2463,15 @@ def create_app() -> gr.Blocks:
                             p_chuppah_ded = gr.Number(label="קיזוז נגן בחבילת חופה (₪)", value=init_pricing[9])
                             p_dj = gr.Number(label="תוספת DJ (₪)", value=init_pricing[10])
                             p_soundman_ot = gr.Number(label="תוספת סאונדמן לחצי שעה (₪)", value=init_pricing[11])
+                            p_band_ot = gr.Number(label="תוספת להקה לחצי שעה (₪)", value=init_pricing[12])
                         with gr.Row():
-                            p_peak_mult = gr.Number(label="מקדם שיא עונה", value=init_pricing[12], step=0.01)
-                            p_winter_mult = gr.Number(label="מקדם הנחת חורף", value=init_pricing[13], step=0.01)
-                            p_std_mult = gr.Number(label="מקדם עונה רגילה", value=init_pricing[14], step=0.01)
+                            p_peak_mult = gr.Number(label="מקדם שיא עונה", value=init_pricing[13], step=0.01)
+                            p_winter_mult = gr.Number(label="מקדם הנחת חורף", value=init_pricing[14], step=0.01)
+                            p_std_mult = gr.Number(label="מקדם עונה רגילה", value=init_pricing[15], step=0.01)
                         with gr.Row():
-                            p_peak_months = gr.Textbox(label="חודשי שיא (מופרד בפסיקים)", value=init_pricing[15], placeholder="3, 4, 8, 9")
-                            p_winter_months = gr.Textbox(label="חודשי חורף (מופרד בפסיקים)", value=init_pricing[16], placeholder="11, 12, 1, 2")
-                            p_std_months = gr.Textbox(label="חודשי עונה רגילה (מופרד בפסיקים)", value=init_pricing[17], placeholder="5, 6, 7, 10")
+                            p_peak_months = gr.Textbox(label="חודשי שיא (מופרד בפסיקים)", value=init_pricing[16], placeholder="3, 4, 8, 9")
+                            p_winter_months = gr.Textbox(label="חודשי חורף (מופרד בפסיקים)", value=init_pricing[17], placeholder="11, 12, 1, 2")
+                            p_std_months = gr.Textbox(label="חודשי עונה רגילה (מופרד בפסיקים)", value=init_pricing[18], placeholder="5, 6, 7, 10")
                         btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
                         pricing_msg = gr.Markdown()
 
@@ -2510,6 +2518,7 @@ def create_app() -> gr.Blocks:
             p_chuppah_ded,
             p_dj,
             p_soundman_ot,
+            p_band_ot,
             p_peak_mult,
             p_winter_mult,
             p_std_mult,
@@ -2709,6 +2718,7 @@ def create_app() -> gr.Blocks:
                 p_chuppah_ded,
                 p_dj,
                 p_soundman_ot,
+                p_band_ot,
                 p_peak_mult,
                 p_winter_mult,
                 p_std_mult,
