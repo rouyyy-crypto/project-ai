@@ -11,6 +11,7 @@ from __future__ import annotations
 import hmac
 import html
 import json
+import logging
 import os
 import re
 import threading
@@ -57,6 +58,8 @@ from logic.database import (
 )
 from logic.locations import KNOWN_CITY_TIERS, normalize_location_text
 from logic.rules_engine import check_availability_and_rules, validate_iso_date
+
+logger = logging.getLogger(__name__)
 
 WEDDING_FORMAT_CHOICES: list[tuple[str, str]] = [
     ("לא צוין", ""),
@@ -1858,6 +1861,7 @@ def on_save_lead_details(
     except ValueError as exc:
         return (*refresh_dashboard(status_filter, selected_lead_id=int(lead_id)), f"❌ שגיאה בפורמט (תאריך נדרש YYYY-MM-DD): {exc}")
     except Exception as exc:
+        logger.exception("on_save_lead_details failed")
         return (*refresh_dashboard(status_filter, selected_lead_id=int(lead_id)), f"❌ שגיאה בשמירת הליד: {exc}")
 
 
@@ -1941,6 +1945,7 @@ def on_recalculate_lead_price(
             f"✅ המחיר חושב מחדש ונשמר (מדויק למנהל: ₪{new_exact:,.0f}).",
         )
     except Exception as exc:
+        logger.exception("on_recalculate_lead_price failed")
         return (
             *refresh_dashboard(status_filter, selected_lead_id=int(lead_id)),
             min_price,
@@ -2024,7 +2029,8 @@ def on_add_musician(name: str, instrument: str, rate: float, status: str, phone:
     try:
         new_id = add_musician(name, instrument, rate, status=status or "קבוע", phone=phone or "", address=address or "")
         return _musicians_rows(), f"✅ נגן נוסף בהצלחה (#{new_id}).", "", "", 1200, "קבוע", "", ""
-    except (ValueError, Exception) as exc:
+    except Exception as exc:
+        logger.exception("on_add_musician failed")
         return _musicians_rows(), f"❌ שגיאה: {exc}", name, instrument, rate, status, phone, address
 
 
@@ -2052,6 +2058,7 @@ def on_update_musician_full(
         msg = f"✅ פרטי נגן #{int(musician_id)} עודכנו." if ok else "❌ לא נמצא נגן עם מזהה זה."
         return _musicians_rows(), msg
     except Exception as exc:
+        logger.exception("on_update_musician_full failed")
         return _musicians_rows(), f"❌ שגיאה: {exc}"
 
 
@@ -2062,7 +2069,8 @@ def on_update_musician_rate(musician_id: float | None, new_rate: float):
         ok = update_musician_rate(int(musician_id), float(new_rate))
         msg = "✅ התעריף עודכן." if ok else "❌ לא נמצא נגן עם מזהה זה."
         return _musicians_rows(), msg
-    except (ValueError, Exception) as exc:
+    except Exception as exc:
+        logger.exception("on_update_musician_rate failed")
         return _musicians_rows(), f"❌ שגיאה: {exc}"
 
 
@@ -2077,7 +2085,8 @@ def on_add_venue(venue_name: str, address: str, distance_category: int, notes: s
     try:
         new_id = add_venue(venue_name, address, int(distance_category), notes=notes or "")
         return _venues_rows(), f"✅ אולם נוסף בהצלחה (#{new_id}).", "", "", 1, ""
-    except (ValueError, Exception) as exc:
+    except Exception as exc:
+        logger.exception("on_add_venue failed")
         return _venues_rows(), f"❌ שגיאה: {exc}", venue_name, address, distance_category, notes
 
 
@@ -2101,6 +2110,7 @@ def on_update_venue(
         msg = f"✅ פרטי אולם #{int(venue_id)} עודכנו." if ok else "❌ לא נמצא אולם עם מזהה זה."
         return _venues_rows(), msg
     except Exception as exc:
+        logger.exception("on_update_venue failed")
         return _venues_rows(), f"❌ שגיאה: {exc}"
 
 
@@ -2115,7 +2125,8 @@ def on_add_booked_date(event_date: str, description: str):
     try:
         new_id = add_booked_date(event_date, description or "")
         return _booked_dates_rows(), f"✅ התאריך נשמר ביומן (#{new_id}).", "", ""
-    except (ValueError, Exception) as exc:
+    except Exception as exc:
+        logger.exception("on_add_booked_date failed")
         return _booked_dates_rows(), f"❌ שגיאה (פורמט נדרש YYYY-MM-DD): {exc}", event_date, description
 
 
@@ -2127,6 +2138,7 @@ def on_update_booked_date(booked_id: float | None, event_date: str, description:
         msg = f"✅ תאריך #{int(booked_id)} עודכן." if ok else "❌ לא נמצא תאריך עם מזהה זה."
         return _booked_dates_rows(), msg
     except Exception as exc:
+        logger.exception("on_update_booked_date failed")
         return _booked_dates_rows(), f"❌ שגיאה (פורמט נדרש YYYY-MM-DD): {exc}"
 
 
@@ -2182,6 +2194,7 @@ def on_save_pricing_config(
         )
         return "✅ הגדרות המחירון נשמרו ב-rules_config.json."
     except Exception as exc:
+        logger.exception("on_save_pricing_config failed")
         return f"❌ שגיאה בשמירת המחירון: {exc}"
 
 
@@ -2252,6 +2265,7 @@ def on_save_thresholds_config(
         )
         return "✅ כללי הסף נשמרו ב-rules_config.json."
     except Exception as exc:
+        logger.exception("on_save_thresholds_config failed")
         return f"❌ שגיאה בשמירת כללי הסף: {exc}"
 
 
@@ -2615,113 +2629,115 @@ def create_app() -> gr.Blocks:
                     btn_recalc_price = gr.Button("🔄 חשב מחיר מחדש", variant="secondary")
                     edit_lead_msg = gr.Markdown()
 
-            with gr.Accordion("⚙️ ניהול מאגר נתונים ומחירון (DB + rules_config.json)", open=False):
-                with gr.Tabs():
-                    with gr.Tab("🎻 נגנים"):
-                        musicians_table = gr.Dataframe(
-                            headers=["מזהה", "שם", "כלי", "תעריף (₪)", "סטטוס", "טלפון", "כתובת"],
-                            datatype=["number", "str", "str", "number", "str", "str", "str"],
-                            interactive=False,
-                            value=[],
-                        )
-                        with gr.Row():
-                            m_name = gr.Textbox(label="שם נגן")
-                            m_inst = gr.Textbox(label="כלי נגינה")
-                            m_rate = gr.Number(label="תעריף (₪)", value=1200)
-                            m_status = gr.Dropdown(label="סטטוס", choices=["קבוע", "מחליף", "מיוחד"], value="קבוע")
-                            m_phone = gr.Textbox(label="טלפון (אופציונלי)")
-                            m_addr = gr.Textbox(label="יישוב/כתובת (אופציונלי)")
-                        with gr.Row():
-                            btn_add_musician = gr.Button("➕ הוסף נגן", variant="primary")
-                            m_target_id = gr.Number(label="מזהה נגן לעדכון/מחיקה", precision=0)
-                            m_new_rate = gr.Number(label="תעריף חדש (₪)", value=1200)
-                            btn_update_musician = gr.Button("💾 עדכן תעריף בלבד")
-                            btn_update_musician_full = gr.Button("✏️ עדכן את כל פרטי הנגן")
-                            btn_delete_musician = gr.Button("🗑️ מחק נגן", variant="stop")
-                        musician_msg = gr.Markdown()
+            with (
+                gr.Accordion("⚙️ ניהול מאגר נתונים ומחירון (DB + rules_config.json)", open=False),
+                gr.Tabs(),
+            ):
+                with gr.Tab("🎻 נגנים"):
+                    musicians_table = gr.Dataframe(
+                        headers=["מזהה", "שם", "כלי", "תעריף (₪)", "סטטוס", "טלפון", "כתובת"],
+                        datatype=["number", "str", "str", "number", "str", "str", "str"],
+                        interactive=False,
+                        value=[],
+                    )
+                    with gr.Row():
+                        m_name = gr.Textbox(label="שם נגן")
+                        m_inst = gr.Textbox(label="כלי נגינה")
+                        m_rate = gr.Number(label="תעריף (₪)", value=1200)
+                        m_status = gr.Dropdown(label="סטטוס", choices=["קבוע", "מחליף", "מיוחד"], value="קבוע")
+                        m_phone = gr.Textbox(label="טלפון (אופציונלי)")
+                        m_addr = gr.Textbox(label="יישוב/כתובת (אופציונלי)")
+                    with gr.Row():
+                        btn_add_musician = gr.Button("➕ הוסף נגן", variant="primary")
+                        m_target_id = gr.Number(label="מזהה נגן לעדכון/מחיקה", precision=0)
+                        m_new_rate = gr.Number(label="תעריף חדש (₪)", value=1200)
+                        btn_update_musician = gr.Button("💾 עדכן תעריף בלבד")
+                        btn_update_musician_full = gr.Button("✏️ עדכן את כל פרטי הנגן")
+                        btn_delete_musician = gr.Button("🗑️ מחק נגן", variant="stop")
+                    musician_msg = gr.Markdown()
 
-                    with gr.Tab("🏛️ אולמות"):
-                        venues_table = gr.Dataframe(
-                            headers=["מזהה", "שם אולם", "כתובת/עיר", "קטגוריית מרחק (1-3)", "הערות"],
-                            datatype=["number", "str", "str", "number", "str"],
-                            interactive=False,
-                            value=[],
-                        )
-                        with gr.Row():
-                            v_name = gr.Textbox(label="שם אולם")
-                            v_addr = gr.Textbox(label="כתובת / עיר")
-                            v_dist = gr.Dropdown(label="קטגוריית מרחק", choices=[1, 2, 3], value=1)
-                            v_notes = gr.Textbox(label="הערות (אופציונלי)")
-                        with gr.Row():
-                            btn_add_venue = gr.Button("➕ הוסף אולם", variant="primary")
-                            v_target_id = gr.Number(label="מזהה אולם לעדכון/מחיקה", precision=0)
-                            btn_update_venue = gr.Button("✏️ עדכן פרטי אולם")
-                            btn_delete_venue = gr.Button("🗑️ מחק אולם", variant="stop")
-                        venue_msg = gr.Markdown()
+                with gr.Tab("🏛️ אולמות"):
+                    venues_table = gr.Dataframe(
+                        headers=["מזהה", "שם אולם", "כתובת/עיר", "קטגוריית מרחק (1-3)", "הערות"],
+                        datatype=["number", "str", "str", "number", "str"],
+                        interactive=False,
+                        value=[],
+                    )
+                    with gr.Row():
+                        v_name = gr.Textbox(label="שם אולם")
+                        v_addr = gr.Textbox(label="כתובת / עיר")
+                        v_dist = gr.Dropdown(label="קטגוריית מרחק", choices=[1, 2, 3], value=1)
+                        v_notes = gr.Textbox(label="הערות (אופציונלי)")
+                    with gr.Row():
+                        btn_add_venue = gr.Button("➕ הוסף אולם", variant="primary")
+                        v_target_id = gr.Number(label="מזהה אולם לעדכון/מחיקה", precision=0)
+                        btn_update_venue = gr.Button("✏️ עדכן פרטי אולם")
+                        btn_delete_venue = gr.Button("🗑️ מחק אולם", variant="stop")
+                    venue_msg = gr.Markdown()
 
-                    with gr.Tab("📅 יומן תאריכים תפוסים"):
-                        booked_table = gr.Dataframe(
-                            headers=["מזהה", "תאריך (YYYY-MM-DD)", "תיאור"],
-                            datatype=["number", "str", "str"],
-                            interactive=False,
-                            value=[],
-                        )
-                        with gr.Row():
-                            b_date = gr.Textbox(label="תאריך תפוס (YYYY-MM-DD)", placeholder="2027-08-12")
-                            b_desc = gr.Textbox(label="תיאור / הערה")
-                            btn_add_booked = gr.Button("➕ הוסף תאריך תפוס", variant="primary")
-                            b_target_id = gr.Number(label="מזהה תאריך לעדכון/מחיקה", precision=0)
-                            btn_update_booked = gr.Button("✏️ עדכן תאריך")
-                            btn_delete_booked = gr.Button("🗑️ הסר תאריך", variant="stop")
-                        booked_msg = gr.Markdown()
+                with gr.Tab("📅 יומן תאריכים תפוסים"):
+                    booked_table = gr.Dataframe(
+                        headers=["מזהה", "תאריך (YYYY-MM-DD)", "תיאור"],
+                        datatype=["number", "str", "str"],
+                        interactive=False,
+                        value=[],
+                    )
+                    with gr.Row():
+                        b_date = gr.Textbox(label="תאריך תפוס (YYYY-MM-DD)", placeholder="2027-08-12")
+                        b_desc = gr.Textbox(label="תיאור / הערה")
+                        btn_add_booked = gr.Button("➕ הוסף תאריך תפוס", variant="primary")
+                        b_target_id = gr.Number(label="מזהה תאריך לעדכון/מחיקה", precision=0)
+                        btn_update_booked = gr.Button("✏️ עדכן תאריך")
+                        btn_delete_booked = gr.Button("🗑️ הסר תאריך", variant="stop")
+                    booked_msg = gr.Markdown()
 
-                    with gr.Tab("💰 הגדרות מחירון"):
-                        init_pricing = _pricing_values_tuple()
-                        with gr.Row():
-                            p_base = gr.Number(label="תעריף בסיס לנגן (₪)", value=init_pricing[0])
-                            p_mgmt = gr.Number(label="דמי ניהול (₪)", value=init_pricing[1])
-                            p_sound = gr.Number(label="עלות הגברה וסאונד (₪)", value=init_pricing[2])
-                        with gr.Row():
-                            p_t1 = gr.Number(label="נסיעות אזור 1 (מקומי)", value=init_pricing[3])
-                            p_t2 = gr.Number(label="נסיעות אזור 2 (מרכז)", value=init_pricing[4])
-                            p_t3 = gr.Number(label="נסיעות אזור 3 (מרוחק)", value=init_pricing[5])
-                        with gr.Row():
-                            p_min_off = gr.Number(label="מרווח תחתון לטווח לקוח (₪)", value=init_pricing[6])
-                            p_max_off = gr.Number(label="מרווח עליון לטווח לקוח (₪)", value=init_pricing[7])
-                        with gr.Row():
-                            p_chuppah = gr.Number(label="חבילת כיסא כלה וחופה בלבד (₪)", value=init_pricing[8])
-                            p_chuppah_ded = gr.Number(label="קיזוז נגן בחבילת חופה (₪)", value=init_pricing[9])
-                            p_dj = gr.Number(label="תוספת DJ (₪)", value=init_pricing[10])
-                            p_soundman_ot = gr.Number(label="תוספת סאונדמן לחצי שעה (₪)", value=init_pricing[11])
-                            p_band_ot = gr.Number(label="תוספת להקה לחצי שעה (₪)", value=init_pricing[12])
-                        with gr.Row():
-                            p_peak_mult = gr.Number(label="מקדם שיא עונה", value=init_pricing[13], step=0.01)
-                            p_winter_mult = gr.Number(label="מקדם הנחת חורף", value=init_pricing[14], step=0.01)
-                            p_std_mult = gr.Number(label="מקדם עונה רגילה", value=init_pricing[15], step=0.01)
-                        with gr.Row():
-                            p_peak_months = gr.Textbox(label="חודשי שיא (מופרד בפסיקים)", value=init_pricing[16], placeholder="3, 4, 8, 9")
-                            p_winter_months = gr.Textbox(label="חודשי חורף (מופרד בפסיקים)", value=init_pricing[17], placeholder="11, 12, 1, 2")
-                            p_std_months = gr.Textbox(label="חודשי עונה רגילה (מופרד בפסיקים)", value=init_pricing[18], placeholder="5, 6, 7, 10")
-                        btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
-                        pricing_msg = gr.Markdown()
+                with gr.Tab("💰 הגדרות מחירון"):
+                    init_pricing = _pricing_values_tuple()
+                    with gr.Row():
+                        p_base = gr.Number(label="תעריף בסיס לנגן (₪)", value=init_pricing[0])
+                        p_mgmt = gr.Number(label="דמי ניהול (₪)", value=init_pricing[1])
+                        p_sound = gr.Number(label="עלות הגברה וסאונד (₪)", value=init_pricing[2])
+                    with gr.Row():
+                        p_t1 = gr.Number(label="נסיעות אזור 1 (מקומי)", value=init_pricing[3])
+                        p_t2 = gr.Number(label="נסיעות אזור 2 (מרכז)", value=init_pricing[4])
+                        p_t3 = gr.Number(label="נסיעות אזור 3 (מרוחק)", value=init_pricing[5])
+                    with gr.Row():
+                        p_min_off = gr.Number(label="מרווח תחתון לטווח לקוח (₪)", value=init_pricing[6])
+                        p_max_off = gr.Number(label="מרווח עליון לטווח לקוח (₪)", value=init_pricing[7])
+                    with gr.Row():
+                        p_chuppah = gr.Number(label="חבילת כיסא כלה וחופה בלבד (₪)", value=init_pricing[8])
+                        p_chuppah_ded = gr.Number(label="קיזוז נגן בחבילת חופה (₪)", value=init_pricing[9])
+                        p_dj = gr.Number(label="תוספת DJ (₪)", value=init_pricing[10])
+                        p_soundman_ot = gr.Number(label="תוספת סאונדמן לחצי שעה (₪)", value=init_pricing[11])
+                        p_band_ot = gr.Number(label="תוספת להקה לחצי שעה (₪)", value=init_pricing[12])
+                    with gr.Row():
+                        p_peak_mult = gr.Number(label="מקדם שיא עונה", value=init_pricing[13], step=0.01)
+                        p_winter_mult = gr.Number(label="מקדם הנחת חורף", value=init_pricing[14], step=0.01)
+                        p_std_mult = gr.Number(label="מקדם עונה רגילה", value=init_pricing[15], step=0.01)
+                    with gr.Row():
+                        p_peak_months = gr.Textbox(label="חודשי שיא (מופרד בפסיקים)", value=init_pricing[16], placeholder="3, 4, 8, 9")
+                        p_winter_months = gr.Textbox(label="חודשי חורף (מופרד בפסיקים)", value=init_pricing[17], placeholder="11, 12, 1, 2")
+                        p_std_months = gr.Textbox(label="חודשי עונה רגילה (מופרד בפסיקים)", value=init_pricing[18], placeholder="5, 6, 7, 10")
+                    btn_save_pricing = gr.Button("💾 שמור הגדרות מחירון", variant="primary")
+                    pricing_msg = gr.Markdown()
 
-                    with gr.Tab("⚖️ כללי סף"):
-                        init_thresholds = _thresholds_values_tuple()
-                        with gr.Row():
-                            t_min_guests = gr.Number(label="מינימום אורחים", value=init_thresholds[0], precision=0)
-                            t_max_guests = gr.Number(label="מקסימום אורחים", value=init_thresholds[1], precision=0)
-                            t_min_band = gr.Number(label="מינימום נגנים (אירוע רגיל)", value=init_thresholds[2], precision=0)
-                            t_chuppah_min_band = gr.Number(label="מינימום נגנים (חופה בלבד)", value=init_thresholds[3], precision=0)
-                        with gr.Row():
-                            t_min_budget = gr.Number(label="תקציב מינימום (₪)", value=init_thresholds[4])
-                            t_date_confirm_days = gr.Number(label="סף ימים לאישור תאריך רחוק", value=init_thresholds[5], precision=0)
-                        t_blocked_locations = gr.Textbox(
-                            label="אזורים / מיקומים חסומים (מופרדים בפסיקים)",
-                            value=init_thresholds[6],
-                            lines=2,
-                        )
-                        btn_save_thresholds = gr.Button("💾 שמור כללי סף", variant="primary")
-                        thresholds_msg = gr.Markdown()
+                with gr.Tab("⚖️ כללי סף"):
+                    init_thresholds = _thresholds_values_tuple()
+                    with gr.Row():
+                        t_min_guests = gr.Number(label="מינימום אורחים", value=init_thresholds[0], precision=0)
+                        t_max_guests = gr.Number(label="מקסימום אורחים", value=init_thresholds[1], precision=0)
+                        t_min_band = gr.Number(label="מינימום נגנים (אירוע רגיל)", value=init_thresholds[2], precision=0)
+                        t_chuppah_min_band = gr.Number(label="מינימום נגנים (חופה בלבד)", value=init_thresholds[3], precision=0)
+                    with gr.Row():
+                        t_min_budget = gr.Number(label="תקציב מינימום (₪)", value=init_thresholds[4])
+                        t_date_confirm_days = gr.Number(label="סף ימים לאישור תאריך רחוק", value=init_thresholds[5], precision=0)
+                    t_blocked_locations = gr.Textbox(
+                        label="אזורים / מיקומים חסומים (מופרדים בפסיקים)",
+                        value=init_thresholds[6],
+                        lines=2,
+                    )
+                    btn_save_thresholds = gr.Button("💾 שמור כללי סף", variant="primary")
+                    thresholds_msg = gr.Markdown()
 
         dashboard_outputs = [
             kpi_html_box,
