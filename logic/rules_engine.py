@@ -16,11 +16,45 @@ Functions:
 """
 
 import json
+import re
 import sqlite3
 from datetime import date as dt_date
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# Python date.weekday(): 0=Monday .. 6=Sunday
+HEBREW_WEEKDAYS: tuple[str, ...] = (
+    "יום שני",
+    "יום שלישי",
+    "יום רביעי",
+    "יום חמישי",
+    "יום שישי",
+    "שבת",
+    "יום ראשון",
+)
+
+
+def validate_iso_date(date: str) -> str:
+    """Validate strict YYYY-MM-DD format and verify it is a real calendar date."""
+    if not isinstance(date, str) or not _ISO_DATE_RE.match(date.strip()):
+        raise ValueError(
+            f"פורמט תאריך לא תקין: '{date}'. נדרש YYYY-MM-DD (למשל '2027-07-15')."
+        )
+    cleaned = date.strip()
+    try:
+        datetime.strptime(cleaned, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"תאריך לא קיים בלוח השנה: '{cleaned}'.") from exc
+    return cleaned
+
+
+def get_hebrew_weekday(date: str) -> str:
+    """Return the deterministic Hebrew weekday name for a YYYY-MM-DD date."""
+    parsed = datetime.strptime(validate_iso_date(date), "%Y-%m-%d").date()
+    return HEBREW_WEEKDAYS[parsed.weekday()]
 
 from logic.locations import is_blocked_location, resolve_location
 
@@ -100,19 +134,22 @@ def check_availability_and_rules(
         except (json.JSONDecodeError, OSError):
             thresholds = {}
 
-    # 0. Date sanity checks (past date & >6 months confirmation)
+    # 0. Date sanity checks (strict YYYY-MM-DD, past date & >6 months confirmation)
     try:
-        parsed_date = datetime.strptime(date.strip(), "%Y-%m-%d").date()
-    except ValueError:
+        cleaned_date = validate_iso_date(date)
+        parsed_date = datetime.strptime(cleaned_date, "%Y-%m-%d").date()
+        weekday_he = HEBREW_WEEKDAYS[parsed_date.weekday()]
+    except ValueError as exc:
         return {
             "is_valid": False,
-            "disqualification_reason": f"פורמט תאריך לא תקין: '{date}'. נדרש YYYY-MM-DD.",
+            "disqualification_reason": str(exc),
         }
 
     today = dt_date.today()
     if parsed_date < today:
         return {
             "is_valid": False,
+            "weekday_he": weekday_he,
             "disqualification_reason": "התאריך המבוקש כבר עבר ולא ניתן לקבוע אליו אירוע.",
         }
 
@@ -125,9 +162,10 @@ def check_availability_and_rules(
     )
 
     # 1. Calendar availability check (Mandatory gate)
-    if not check_date_availability(date, db_path=db_path):
+    if not check_date_availability(cleaned_date, db_path=db_path):
         return {
             "is_valid": False,
+            "weekday_he": weekday_he,
             "disqualification_reason": "Requested date is already booked.",
         }
 
@@ -210,6 +248,7 @@ def check_availability_and_rules(
 
     result: dict[str, Any] = {
         "is_valid": True,
+        "weekday_he": weekday_he,
         "disqualification_reason": None,
     }
     if date_confirmation_needed:

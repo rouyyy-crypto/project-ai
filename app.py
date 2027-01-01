@@ -56,7 +56,7 @@ from logic.database import (
     upsert_in_progress_lead,
 )
 from logic.locations import KNOWN_CITY_TIERS, normalize_location_text
-from logic.rules_engine import check_availability_and_rules
+from logic.rules_engine import check_availability_and_rules, validate_iso_date
 
 WEDDING_FORMAT_CHOICES: list[tuple[str, str]] = [
     ("לא צוין", ""),
@@ -707,13 +707,21 @@ def _parse_and_normalize_date(text: str) -> str | None:
     iso_match = re.search(r"(?:^|[^\d])(20\d{2})[-/.](0[1-9]|1[0-2])[-/.](0[1-9]|[12]\d|3[01])(?:$|[^\d])", text)
     if iso_match:
         year, month, day = iso_match.groups()
-        return f"{year}-{month}-{day}"
+        candidate = f"{year}-{month}-{day}"
+        try:
+            return validate_iso_date(candidate)
+        except ValueError:
+            return None
 
     # Match European/Israeli format: DD-MM-YYYY or DD/MM/YYYY or DD.MM.YYYY
     dmy_match = re.search(r"(?:^|[^\d])(0[1-9]|[12]\d|3[01])[-/.](0[1-9]|1[0-2])[-/.](20\d{2})(?:$|[^\d])", text)
     if dmy_match:
         day, month, year = dmy_match.groups()
-        return f"{year}-{month}-{day}"
+        candidate = f"{year}-{month}-{day}"
+        try:
+            return validate_iso_date(candidate)
+        except ValueError:
+            return None
 
     return None
 

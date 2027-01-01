@@ -23,32 +23,21 @@ from logic.database import (
     get_venues,
     save_lead,
 )
-from logic.rules_engine import check_availability_and_rules
+from logic.rules_engine import (
+    check_availability_and_rules,
+    get_hebrew_weekday,
+    validate_iso_date as _validate_iso_date,
+)
 from logic.rules_engine import check_date_availability as _raw_check_date_availability
-
-_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-def _validate_iso_date(date: str) -> str:
-    """Validate that a date string uses strict YYYY-MM-DD format and is a real calendar date."""
-    if not isinstance(date, str) or not _ISO_DATE_RE.match(date.strip()):
-        raise ValueError(
-            f"Invalid date '{date}'. Expected strict YYYY-MM-DD format (e.g., '2027-07-15')."
-        )
-    cleaned = date.strip()
-    try:
-        datetime.strptime(cleaned, "%Y-%m-%d")
-    except ValueError as exc:
-        raise ValueError(f"Invalid calendar date '{cleaned}': {exc}.") from exc
-    return cleaned
 
 
 def check_date_availability(date: str) -> dict[str, Any]:
-    """Check calendar availability, past-date validity, and >6-month confirmation flag."""
+    """Check calendar availability, deterministic Hebrew weekday, past-date validity, and >6-month flag."""
     cleaned_date = _validate_iso_date(date)
     res = check_availability_and_rules(date=cleaned_date)
     out: dict[str, Any] = {
         "date": cleaned_date,
+        "weekday_he": res.get("weekday_he") or get_hebrew_weekday(cleaned_date),
         "available": bool(res.get("is_valid")),
         "is_valid": bool(res.get("is_valid")),
     }

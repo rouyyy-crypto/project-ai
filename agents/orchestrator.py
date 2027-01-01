@@ -19,6 +19,7 @@ from google import genai
 from google.genai import types
 
 from logic.database import STATUS_IN_PROGRESS, normalize_status
+from logic.rules_engine import HEBREW_WEEKDAYS
 from agents.tool_calling import execute_tool_calls, tools
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -127,7 +128,9 @@ def _load_knowledge_base() -> str:
 def _format_session_state_block(state: dict[str, Any] | None) -> str:
     """Format mutable UI session state cleanly for current-turn context injection."""
     payload = dict(state) if state else {}
-    payload["current_date"] = dt_date.today().strftime("%Y-%m-%d")
+    today = dt_date.today()
+    payload["current_date"] = today.strftime("%Y-%m-%d")
+    payload["current_weekday_he"] = HEBREW_WEEKDAYS[today.weekday()]
     return (
         '<session_state note="System-tracked booking context for the current turn only. '
         "This is NOT customer dialogue and NOT official band policy; if the customer's "
