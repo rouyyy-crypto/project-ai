@@ -12,7 +12,7 @@ The system is a hybrid AI pre-sales and booking agent tailored exclusively for *
 * **Core Engineering Philosophy:** Combine **Generative AI** (for natural Hebrew conversation, entity extraction, and document-grounded Q&A) with **Deterministic Code** (for calendar availability checks, rule-based lead filtering, and exact mathematical pricing—eliminating LLM hallucinations).
 * **Target Users:**
   1. **Engaged Couples / Event Planners:** Interact via a direct-link Customer Chat UI (`/`) in a unified, single-viewport WhatsApp-style conversational flow (with a collapsible "כפתורים מהירים" toggle for optional quick-reply starter buttons, never blocking free-text questions) to inquire about the band, specify event needs, and receive an initial specification & price range.
-  2. **Band Managers:** Interact via the dedicated Internal CRM Dashboard (`/manager`) to view status statistics cards, filter leads by status (**In Progress / בתהליך**, **Ready / מוכנות**, **Closed / סגורות**, **Cancelled / מבוטלות**), inspect event details (including `band_size` / `מס' נגנים`), conversation summaries & transcripts alongside both the customer-facing price range and the exact deterministic cost breakdown, transition leads between statuses (including moving back to **בתהליך**), and manage local DB tables (`musicians`, `venues`, `booked_dates`) and `rules_config.json` pricing parameters.
+  2. **Band Managers:** Interact via the dedicated, **password-protected** Internal CRM Dashboard (`/manager`, secured via `MANAGER_PASSWORD` in `.env`) to view status statistics cards, filter leads by status (**In Progress / בתהליך**, **Ready / מוכנות**, **Closed / סגורות**, **Cancelled / מבוטלות**), inspect event details (including `band_size` / `מס' נגנים` and `wedding_format`), conversation summaries & transcripts alongside both the customer-facing price range and the exact deterministic cost breakdown (including DJ, soundman overtime, and band overtime), edit leads and trigger deterministic quote recalculation, transition leads between statuses (with automatic `booked_dates` sync and conflict warnings), perform full CRUD on local DB tables (`musicians`, `venues`, `booked_dates`), and edit both pricing and threshold parameters in `rules_config.json`.
 
 ---
 
@@ -52,7 +52,7 @@ The codebase is divided into 3 decoupled modules to prevent merge conflicts and 
 
 | Module & Directory | Core Responsibility | Required Tool Types / Mechanisms (Abstract) | Specific Responsibilities & Constraints |
 | :--- | :--- | :--- | :--- |
-| **1. AI & Knowledge Grounding Engine**<br>(`agents/` & `tool_calling.py`) | Conversational flow, entity extraction, full-context document grounding, and tool invocation. | • **Conversational LLM:** For Hebrew NLU, persona adherence, and structured entity extraction.<br>• **Multi-Turn Memory Management:** Clean conversation history plus per-turn `<session_state>` context injection.<br>• **Full-Context Prompt Grounding:** Auto-discovers and mtime-caches `data/*.txt` inside explicit `<knowledge_base>` delimiters within a static `system_instruction` (enabling Gemini implicit prefix caching).<br>• **Function / Tool Calling:** Structured interface to trigger deterministic backend functions, including read-only reference lookups (`lookup_band_resources`). | • Must enforce strict grounding in `data/` documents.<br>• Must never calculate prices internally or expose private musician PII (`phone`, `address`); must delegate to `logic/` tools. |
+| **1. AI & Knowledge Grounding Engine**<br>(`agents/`) | Conversational flow, entity extraction, full-context document grounding, and tool invocation. | • **Conversational LLM:** For Hebrew NLU, persona adherence, and structured entity extraction.<br>• **Multi-Turn Memory Management:** Clean conversation history plus per-turn `<session_state>` context injection (including `current_date` and deterministic `current_weekday_he`).<br>• **Full-Context Prompt Grounding:** Auto-discovers and mtime-caches `data/*.txt` inside explicit `<knowledge_base>` delimiters within a static `system_instruction` (enabling Gemini implicit prefix caching).<br>• **Function / Tool Calling:** Structured interface to trigger deterministic backend functions, including read-only reference lookups (`lookup_band_resources`).<br>• **Timeout & Error Resilience:** Explicit timeout (`GEMINI_TIMEOUT_SECONDS`), bounded retries, and Hebrew fallback responses. | • Must enforce strict grounding in `data/` documents.<br>• Must never invent weekdays, silently mutate parameters on tool errors, or approve dates while location is ambiguous.<br>• Must never calculate prices internally or expose private musician PII (`phone`, `address`); must delegate to `logic/` tools. |
 | **2. Business Logic & Data**<br>(`logic/`) | Deterministic rules evaluation, availability checking, pricing math, and persistence. | • **Relational Database Engine:** Lightweight local SQL storage for calendar dates, pricing tables, and leads.<br>• **Externalized Rules Configuration:** Declarative config file (JSON) for flexible threshold/disqualification rules.<br>• **Deterministic Calculation Engine:** Pure mathematical functions for travel, lineup, sound, and seasonal pricing. | • Must return structured, predictable outputs (e.g., pass/fail + reason, price range + exact breakdown).<br>• Must handle edge cases (e.g., mid-conversation date/guest updates). |
 | **3. Frontend & Showcase**<br>(`app.py`) | User interfaces for both customer interaction and manager lead review. | • **Python Web UI Framework:** Gradio multi-route app (`/` for direct Customer Chat link, `/manager` for Band Manager CRM Dashboard).<br>• **Session State Management:** Preserving chat history per user session.<br>• **Tabular Data Viewer & KPI Summary:** Displaying summary statistics cards by lead status, live database records (including `מס' נגנים`), conversation summary/transcript, customer price range, and manager exact cost breakdown. | • Must expose a direct shareable Customer Chat route (`/`) with a unified single-viewport WhatsApp-style RTL chat (internal chat scroll only) and a collapsible "כפתורים מהירים" toggle for optional quick-reply starter buttons (no mandatory pre-chat form).<br>• Must expose a dedicated `/manager` CRM Dashboard route displaying **בתהליך** (active in-progress conversations), **מוכנות** (qualified/pending approval), **סגורות** (closed by manager), and **מבוטלות** (disqualified) leads.<br>• Must support zero-cost cloud deployment. |
 
@@ -80,11 +80,15 @@ project-ai/
 │   └── tool_calling.py     # Tool schemas, argument validation, and execution dispatch
 │
 ├── logic/                  # Module 2: Deterministic Code & Data
-│   ├── database.py         # Relational SQLite operations (calendar, read-only lookups, lead persistence)
-│   ├── rules_engine.py     # Date availability check & threshold disqualification logic
+│   ├── database.py         # Relational SQLite operations (calendar, read-only lookups, lead persistence, config CRUD)
+│   ├── locations.py        # City normalization, abbreviations, blocked-region matching & ambiguity detection
+│   ├── rules_engine.py     # Date validation, Hebrew weekday lookup, availability check & threshold disqualification logic
 │   ├── pricing_calc.py     # Deterministic price calculation (range for client, exact for manager)
 │   ├── rules_config.json   # Authoritative disqualification thresholds and pricing parameters
 │   └── seed_data.py        # Idempotent reference data & test-calendar seeder
+│
+├── tests/                  # Automated unit & regression tests
+│   └── test_noam_qa_fixes.py
 │
 └── data/                   # Domain Knowledge Base (Full-Context Grounding) & local SQLite DB
     ├── band_data.db        # Local SQLite database (Excluded from Git via .gitignore)
@@ -112,10 +116,15 @@ When the AI Agent (`agents/orchestrator.py`) finishes extracting mandatory detai
     "event_type": "string",
     "band_size": "integer",
     "sound_required": "boolean",
-    "musical_style": "string"
+    "musical_style": "string",
+    "wedding_format": "string | null"
   },
   "backend_response": {
     "is_valid": "boolean",
+    "weekday_he": "string (optional)",
+    "is_ambiguous": "boolean (optional)",
+    "location_candidates": "string[] (optional)",
+    "requires_manager_escalation": "boolean (optional)",
     "disqualification_reason": "string | null",
     "customer_price_range": {
       "min_price": "number",
@@ -123,9 +132,13 @@ When the AI Agent (`agents/orchestrator.py`) finishes extracting mandatory detai
     },
     "manager_exact_breakdown": {
       "base_musicians_cost": "number",
+      "management_fee": "number",
       "travel_surcharge": "number",
       "sound_equipment_cost": "number",
       "seasonal_adjustment": "number",
+      "dj_addon_cost": "number",
+      "soundman_overtime_cost": "number",
+      "band_overtime_cost": "number",
       "total_exact_price": "number"
     }
   }
@@ -178,10 +191,14 @@ These interfaces define the expected inputs and outputs for the deterministic fu
   - `event_type` (`string`)
 - **Return Payload:**
   - `is_valid` (`boolean`)
+  - `weekday_he` (`string`, deterministic Hebrew weekday name when `date` is valid)
   - `disqualification_reason` (`string | null`)
+  - `is_ambiguous` (`boolean`, optional) & `location_candidates` (`list[str]`, optional)
+  - `requires_manager_escalation` (`boolean`, optional)
+  - `date_confirmation_needed` (`boolean`, optional) & `date_confirmation_note` (`string`, optional)
 
 ### 8.2 Deterministic Pricing Interface
-- **Function / Tool Name:** `calculate_quote` (or deterministic pricing entry point in `logic/`)
+- **Function / Tool Name:** `calculate_quote` (implemented in `logic/pricing_calc.py`)
 - **Purpose:** Computes an estimated price range for the customer view and an exact cost breakdown for the band manager view based on deterministic rules and pricing data.
 - **Input Parameters:**
   - `date` (`string`, `YYYY-MM-DD`)
@@ -190,9 +207,16 @@ These interfaces define the expected inputs and outputs for the deterministic fu
   - `musical_style` (`string`)
   - `band_size` (`integer`)
   - `sound_required` (`boolean`)
+  - `requested_musicians` (`list[str] | null`, optional)
+  - `wedding_format` (`string`, default `"full_wedding"`)
+  - `dj_overtime_half_hours` (`integer`, default `0`)
+  - `band_overtime_half_hours` (`integer`, default `0`, billed per musician)
 - **Return Payload:**
+  - `wedding_format`: `string`
+  - `is_exact_package`: `boolean`
   - `customer_price_range`: `{ "min_price": number, "max_price": number }`
-  - `manager_exact_breakdown`: `{ "base_musicians_cost": number, "travel_surcharge": number, "sound_equipment_cost": number, "seasonal_adjustment": number, "total_exact_price": number }`
+  - `manager_exact_breakdown`: `{ "base_musicians_cost": number, "management_fee": number, "travel_surcharge": number, "sound_equipment_cost": number, "seasonal_adjustment": number, "dj_addon_cost": number, "soundman_overtime_cost": number, "band_overtime_cost": number, "total_exact_price": number }`
+  - `location_recognized`: `boolean`
 
 ### 8.3 Lead Persistence Interface
 - **Function / Tool Name:** `save_lead` (or database persistence function in `logic/`)
@@ -211,9 +235,9 @@ These interfaces define the expected inputs and outputs for the deterministic fu
 
   ---
 
-## 9. Mock Functions (פונקציות דמה)
+## 9. Mock Functions (פונקציות דמה — ארכיון לעיון)
 
-Placeholder implementations matching the Section 8 interfaces so agent and UI flows can be tested against predictable mock data before final backend/database logic is complete[cite: 2, 3, 4].
+Historical placeholder implementations matching the initial Section 8 interfaces before the real deterministic modules in `logic/` (`rules_engine.py`, `pricing_calc.py`, `database.py`, `locations.py`) were implemented.
 
 ```python
 from typing import Any, Dict, List, Optional
